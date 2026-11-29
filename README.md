@@ -99,8 +99,8 @@ tools/make-icon.ps1     # 512px -> 多尺寸 ICO（16/24/32/48/64/128/256）
 
 ## 项目结构
 
-源码目录保持干净：**不放 exe、构建缓存和安装产物**（`.gitignore` 已覆盖）；
-`assets/` 里只有可编辑的图标源文件：
+源码目录保持干净：根目录不放 exe 和构建缓存，`target/` 被 `.gitignore` 忽略；
+`dist/` 只放发布安装包，`assets/` 里只有可编辑的图标源文件：
 
 ```
 fennec/
@@ -110,6 +110,11 @@ fennec/
 ├── .gitignore
 ├── build.ps1               # 编译，产物只写进 target/
 ├── install.ps1             # 装到 C:\Program Files\Fennec（需管理员）
+├── installer/
+│   ├── fennec.iss          # Inno Setup 安装脚本
+│   └── Fennec.ico          # 安装/快捷方式图标
+├── dist/
+│   └── Fennec-Setup-0.2.0.exe
 ├── README.md
 ├── assets/
 │   ├── logo-source.png     # 1200px 白底线稿母版（已去水印）
@@ -146,6 +151,25 @@ fennec/
 
 ## 安装 / 升级
 
+### 安装包（推荐）
+
+直接运行 `dist\Fennec-Setup-0.2.0.exe`：
+
+- 安装到 `C:\Program Files\Fennec`
+- 创建开始菜单快捷方式，可选桌面快捷方式
+- 可选“登录时启动”（写入 HKCU Run）
+- 检测到旧版 `%APPDATA%\NetSpeedTray\config.ini` 时迁移到 `%APPDATA%\Fennec\config.ini`
+- 自带卸载程序（设置 → 应用 → Fennec）
+- 未签名，SmartScreen 提示时选择“更多信息 → 仍要运行”
+
+SHA256：
+
+```text
+670E8A11EE8DAD52B40947E2C88A153A873824B16373048A72D096BDF2155948
+```
+
+### 脚本安装（开发用）
+
 ```powershell
 # 以管理员身份运行（会弹 UAC）
 .\install.ps1 -Autostart
@@ -169,9 +193,19 @@ fennec/
 | `-Autostart` | 注册开机自启；不传时旧版/现有注册项也会迁移 |
 | `-Start` | 安装完立即启动（继承管理员权限，不推荐日常使用） |
 
-**升级**：`.\build.ps1` → 管理员运行 `.\install.ps1 -Autostart` → 双击桌面快捷方式重新启动。
+**升级**：安装包直接运行新版本覆盖安装；脚本方式 `.\build.ps1` → 管理员运行 `.\install.ps1 -Autostart` → 双击桌面快捷方式重新启动。
 配置和窗口位置保存在 `%APPDATA%`，升级不会丢。若换了图标但资源管理器还显示旧图，
 运行一次 `ie4uinit.exe -show` 刷新图标缓存。
+
+### 重新生成安装包
+
+需要 Inno Setup 6：
+
+```powershell
+ISCC.exe installer\fennec.iss
+```
+
+输出 `dist\Fennec-Setup-<version>.exe`。
 
 ## 卸载
 
