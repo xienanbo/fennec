@@ -1,0 +1,6 @@
+[build]
+target = "x86_64-pc-windows-gnu"
+
+# 直接用 Rust 工具链自带的 ld.lld 链接，不需要装 MSVC 或 MinGW
+[target.x86_64-pc-windows-gnu]
+linker = "C:/Users/41361/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/rust-lld.exe"

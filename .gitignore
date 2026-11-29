@@ -1,0 +1,12 @@
+# 构建产物（build.ps1 只会写进 target/）
+/target/
+
+# 安装/打包产物
+/Fennec.exe
+/Fennec.ico
+
+# 旧版遗留，一并忽略
+/NetSpeedTray.exe
+/NetSpeedTray.ico
+*.pdb
+*.ilk
