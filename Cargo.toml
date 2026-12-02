@@ -1,6 +1,6 @@
 [package]
 name = "fennec"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2021"
 description = "Fennec - 任务栏实时网速小窗"
 

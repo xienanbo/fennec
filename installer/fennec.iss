@@ -1,5 +1,5 @@
 #define MyAppName "Fennec"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "1.0.0"
 #define MyAppPublisher "xienanbo"
 #define MyAppURL "https://github.com/xienanbo/fennec"
 #define MyAppExeName "Fennec.exe"
@@ -28,7 +28,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 CloseApplications=yes
-VersionInfoVersion=0.2.0.0
+VersionInfoVersion=1.0.0.0
 VersionInfoDescription=Fennec Setup
 
 [Languages]

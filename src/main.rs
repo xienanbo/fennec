@@ -14,27 +14,23 @@ pub struct App {
     pub hwnd: HWND,
     pub cfg: config::Config,
     pub sampler: net::Sampler,
-    pub totals: (u64, u64),
     pub down_bps: f64,
     pub up_bps: f64,
 
-    // 缓存好的宽字符串（带结尾 NUL），避免每秒重新转换
-    pub down_w: Vec<u16>,
-    pub up_w: Vec<u16>,
-    pub cpu_w: Vec<u16>,
-    pub mem_w: Vec<u16>,
+    // 缓存好的宽字符串（带结尾 NUL），避免每秒重新转换。只存数值，图标/字母单独画。
+    pub down_txt: Vec<u16>,
+    pub up_txt: Vec<u16>,
+    pub cpu_txt: Vec<u16>,
+    pub mem_txt: Vec<u16>,
 
-    /// 四宫格第一列的固定宽度（由预留字符串算出，永不随数值变化）
-    pub grid_col1: i32,
+    /// 四宫格固定几何：左列总宽、左列标签宽（箭头 + 空格）、右列标签宽（字母 + 空格）
+    pub col1: i32,
+    pub lab1: i32,
+    pub lab2: i32,
 
-    pub paused: bool,
+    /// 窗口当前是否真的显示着（全屏时被藏起来）
+    pub visible: bool,
     pub dpi: u32,
-
-    // 左键：按下后移动超过阈值算拖动，否则算点击
-    pub pressed: bool,
-    pub dragging: bool,
-    pub press_x: i32,
-    pub press_y: i32,
 
     pub font: HFONT,
     pub font_px: i32,
@@ -50,7 +46,6 @@ pub struct App {
     pub mask_bits: *mut u8,
     pub buf_w: i32,
     pub buf_h: i32,
-
 
     // CPU / 内存（默认关闭）
     pub cpu_prev: (u64, u64, u64), // idle, kernel, user
@@ -77,35 +72,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             0
         }
         WM_TIMER => {
-            ui::on_timer();
+            if w == ui::TIMER_ID {
+                ui::on_timer();
+            } else if w == ui::TIMER_FAST_ID {
+                ui::on_fast_timer();
+            }
             0
         }
-        WM_LBUTTONDOWN => {
-            let x = (l & 0xFFFF) as i16 as i32;
-            let y = ((l >> 16) & 0xFFFF) as i16 as i32;
-            ui::on_press(hwnd, x, y);
-            0
-        }
-        WM_MOUSEMOVE => {
-            let x = (l & 0xFFFF) as i16 as i32;
-            let y = ((l >> 16) & 0xFFFF) as i16 as i32;
-            ui::on_drag_check(hwnd, x, y);
-            0
-        }
+        // 窗口固定不可移动：按下不做任何事，松开时若还在窗口内就当单击。
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => 0,
         WM_LBUTTONUP => {
             let x = (l & 0xFFFF) as i16 as i32;
             let y = ((l >> 16) & 0xFFFF) as i16 as i32;
-            ui::on_release(x, y);
+            ui::on_mouse_up(x, y);
             0
         }
-        // 双击的第二下不再重复弹窗
-        WM_LBUTTONDBLCLK => 0,
         WM_RBUTTONUP => {
             ui::show_menu();
-            0
-        }
-        WM_EXITSIZEMOVE => {
-            ui::on_moved();
             0
         }
         WM_DPICHANGED => {

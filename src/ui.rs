@@ -1,6 +1,5 @@
 // 窗口、托盘、菜单、绘制。全部在 UI 线程上，单线程，无异步运行时。
 
-use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
 
@@ -11,26 +10,22 @@ use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetSystemTimes};
 use windows_sys::Win32::UI::HiDpi::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::{app, net, procs, wide, App};
 
 const CLASS_NAME: &str = "FennecWnd";
-const TIMER_ID: usize = 1;
+pub const TIMER_ID: usize = 1; // 采样：1 秒
+pub const TIMER_FAST_ID: usize = 2; // 位置跟随 / 全屏遮挡检查：250 毫秒
+const FAST_TICK_MS: u32 = 250;
 
-const ID_PAUSE: usize = 1001;
-const ID_RESET: usize = 1002;
 const ID_AUTOSTART: usize = 1003;
-const ID_SNAP: usize = 1004;
 const ID_CPU: usize = 1005;
 const ID_EXIT: usize = 1006;
 const ID_FONT_BASE: usize = 1100;
-const ID_OPAC_BASE: usize = 1200;
 const ID_NIC_BASE: usize = 1300;
 
 const FONT_CHOICES: [i32; 5] = [10, 12, 13, 15, 17];
-const OPAC_CHOICES: [u8; 5] = [255, 235, 200, 160, 120];
 
 const BG: (u8, u8, u8) = (24, 24, 27);
 const C_DOWN: (u8, u8, u8) = (126, 214, 140);
@@ -105,20 +100,17 @@ pub fn run() {
             font_px: cfg.font_px,
             cfg,
             sampler: net::Sampler::new(),
-            totals: (0, 0),
             down_bps: 0.0,
             up_bps: 0.0,
-            down_w: wide("↓ 0 B/s"),
-            up_w: wide("↑ 0 B/s"),
-            cpu_w: Vec::new(),
-            mem_w: Vec::new(),
-            grid_col1: 0,
-            paused: false,
+            down_txt: wide("0 B/s"),
+            up_txt: wide("0 B/s"),
+            cpu_txt: wide("0%"),
+            mem_txt: wide("0%"),
+            col1: 0,
+            lab1: 0,
+            lab2: 0,
+            visible: false,
             dpi,
-            pressed: false,
-            dragging: false,
-            press_x: 0,
-            press_y: 0,
             font: null_mut(),
             dst_dc: null_mut(),
             dst_bmp: null_mut(),
@@ -140,13 +132,17 @@ pub fn run() {
         let px = app.font_px;
         set_font(app, px);
 
-        // 首次布局：先按内容算尺寸，再按配置定位
+        // 按内容算尺寸，再贴到任务栏托盘区
         layout(app);
         render(app);
+        if show_above_taskbar(app) {
+            app.visible = true;
+        }
 
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, TIMER_ID, 1000, None);
+        SetTimer(hwnd, TIMER_FAST_ID, FAST_TICK_MS, None);
         on_timer();
+        on_fast_timer();
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -156,6 +152,7 @@ pub fn run() {
 
         // 退出清理
         KillTimer(hwnd, TIMER_ID);
+        KillTimer(hwnd, TIMER_FAST_ID);
         let app = crate::app();
         free_dibs(app);
         if !app.font.is_null() {
@@ -200,19 +197,21 @@ pub fn layout(app: &mut App) {
         let screen = GetDC(null_mut());
         SelectObject(screen, app.font as _);
 
-        // 列宽由"最宽的可能出现的内容"决定，跟当前数值无关 —— 所以永远不会跳动
+        // 列宽由"最宽的可能出现的内容"决定，跟当前数值无关 —— 所以永远不会跳动。
+        // 标签（↓ / ↑ / C / M）和数值分成两格：标签左对齐、数值左对齐，
+        // 这样 C / M 上下对齐，百分比的首位数字也上下对齐（比例字体下 M 比 C 宽，合并成
+        // 一个字符串时后面的数字就会错位）。
         let m = |s: &str| -> i32 {
             let t = wide(s);
             let mut sz: SIZE = std::mem::zeroed();
             GetTextExtentPoint32W(screen, t.as_ptr(), (t.len() - 1) as i32, &mut sz);
             sz.cx
         };
-        let col1 = m("↓ 888.8 MB/s").max(m("↑ 888.8 MB/s"));
-        let col2 = if app.cfg.show_cpu {
-            m("C 100%").max(m("M 100%"))
-        } else {
-            0
-        };
+        let sp = m(" ");
+        let lab1 = m("↓").max(m("↑")) + sp;
+        let col1 = lab1 + m("888.8 MB/s");
+        let lab2 = m("C").max(m("M")) + sp;
+        let col2 = lab2 + m("100%");
 
         let pad = scale(app, 8);
         let gap = scale(app, 10);
@@ -224,13 +223,10 @@ pub fn layout(app: &mut App) {
             w += gap + col2;
         }
         let h = line_h * 2 + vpad * 2;
-        app.grid_col1 = col1;
 
-        let (x, y) = if app.cfg.snap || app.cfg.x < -30000 {
-            snap_pos(app, w, h)
-        } else {
-            (app.cfg.x, app.cfg.y)
-        };
+        app.col1 = col1;
+        app.lab1 = lab1;
+        app.lab2 = lab2;
 
         let size_changed = app.buf_w != w || app.buf_h != h;
         if size_changed {
@@ -246,65 +242,93 @@ pub fn layout(app: &mut App) {
             app.buf_w = w;
             app.buf_h = h;
         }
+        ReleaseDC(null_mut(), screen);
+    }
+}
 
+/// 按任务栏托盘区算窗口左上角。窗口右边缘正好落在"显示隐藏的图标"三角按钮的左边，
+/// 三角按钮内部的图标左右各留一个边距（scale 8），小窗右侧也留同样的边距，
+/// 所以「小窗 ↔ 三角」和「三角 ↔ 第一个托盘图标」的视觉间距一致。
+unsafe fn taskbar_pos(app: &App) -> Option<(i32, i32)> {
+    let tb_cls = wide("Shell_TrayWnd");
+    let tb = FindWindowW(tb_cls.as_ptr(), std::ptr::null());
+    if tb.is_null() || IsWindowVisible(tb) == 0 {
+        return None;
+    }
+    let mut r: RECT = std::mem::zeroed();
+    GetWindowRect(tb, &mut r);
+    if r.right - r.left < 40 || r.bottom - r.top < 20 {
+        return None;
+    }
+
+    let notify_cls = wide("TrayNotifyWnd");
+    let notify = FindWindowExW(tb, null_mut(), notify_cls.as_ptr(), std::ptr::null());
+    if notify.is_null() {
+        return None;
+    }
+    let mut nr: RECT = std::mem::zeroed();
+    GetWindowRect(notify, &mut nr);
+    if nr.right - nr.left < 8 || nr.bottom - nr.top < 8 {
+        return None;
+    }
+
+    let horizontal = (r.right - r.left) > (r.bottom - r.top);
+    if horizontal {
+        if nr.left <= r.left || nr.left >= r.right {
+            return None;
+        }
+        let x = nr.left - app.buf_w;
+        let y = r.top + (r.bottom - r.top - app.buf_h) / 2;
+        Some((x.max(r.left), y))
+    } else {
+        if nr.top <= r.top || nr.top >= r.bottom {
+            return None;
+        }
+        let x = r.left + (r.right - r.left - app.buf_w) / 2;
+        let y = nr.top - app.buf_h;
+        Some((x, y.max(r.top)))
+    }
+}
+
+/// 只有在位置/尺寸真的变了才调用 SetWindowPos。
+unsafe fn sync_position(app: &App) -> bool {
+    let Some((x, y)) = taskbar_pos(app) else {
+        return false;
+    };
+    let mut r: RECT = std::mem::zeroed();
+    GetWindowRect(app.hwnd, &mut r);
+    if r.left != x
+        || r.top != y
+        || (r.right - r.left) != app.buf_w
+        || (r.bottom - r.top) != app.buf_h
+    {
         SetWindowPos(
             app.hwnd,
             HWND_TOPMOST,
             x,
             y,
-            w,
-            h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            app.buf_w,
+            app.buf_h,
+            SWP_NOACTIVATE,
         );
-        ReleaseDC(null_mut(), screen);
     }
+    true
 }
 
-/// 计算吸附到任务栏托盘区时的位置
-unsafe fn snap_pos(app: &App, w: i32, h: i32) -> (i32, i32) {
-    let tb_cls = wide("Shell_TrayWnd");
-    let tb = FindWindowW(tb_cls.as_ptr(), std::ptr::null());
-    if tb.is_null() {
-        return fallback_pos(app, w, h);
-    }
-    if IsWindowVisible(tb) == 0 {
-        return fallback_pos(app, w, h);
-    }
-    let mut r: RECT = std::mem::zeroed();
-    GetWindowRect(tb, &mut r);
-    if r.right - r.left < 40 || r.bottom - r.top < 20 {
-        return fallback_pos(app, w, h);
-    }
-
-    let notify_cls = wide("TrayNotifyWnd");
-    let notify = FindWindowExW(tb, null_mut(), notify_cls.as_ptr(), std::ptr::null());
-    let mut nr = r;
-    if !notify.is_null() {
-        GetWindowRect(notify, &mut nr);
-        if nr.left <= r.left || nr.left >= r.right {
-            nr = r;
-        }
-    }
-
-    let horizontal = (r.right - r.left) > (r.bottom - r.top);
-    if horizontal {
-        let x = nr.left - w - scale(app, 8);
-        let y = r.top + (r.bottom - r.top - h) / 2;
-        (x.max(r.left + 4), y)
-    } else {
-        let x = r.left + (r.right - r.left - w) / 2;
-        let y = nr.top - h - scale(app, 6);
-        (x, y.max(r.top + 4))
-    }
-}
-
-unsafe fn fallback_pos(app: &App, w: i32, h: i32) -> (i32, i32) {
-    let mut wa: RECT = std::mem::zeroed();
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut c_void, 0);
-    (
-        wa.right - w - scale(app, 8),
-        wa.bottom - h - scale(app, 8),
-    )
+unsafe fn show_above_taskbar(app: &App) -> bool {
+    let Some((x, y)) = taskbar_pos(app) else {
+        return false;
+    };
+    SetWindowPos(
+        app.hwnd,
+        HWND_TOPMOST,
+        x,
+        y,
+        app.buf_w,
+        app.buf_h,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+    true
 }
 
 // ---------------------------------------------------------------- 绘制
@@ -318,7 +342,7 @@ unsafe fn make_dib(w: i32, h: i32, bits: &mut *mut u8) -> HBITMAP {
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
-    let mut p: *mut c_void = null_mut();
+    let mut p: *mut std::ffi::c_void = null_mut();
     let bmp = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut p, null_mut(), 0);
     *bits = p as *mut u8;
     bmp
@@ -416,26 +440,69 @@ pub fn render(app: &App) {
             *app.dst_bits.add(i * 4 + 3) = 1;
         }
 
-        // 四宫格：左列 ↓/↑，右列 C/M。所有坐标和尺寸都是常量，不随数值变化。
+        // 四宫格：左列 ↓/↑，右列 C/M。标签列和数值列坐标都是常量，不随数值变化。
         let pad = scale(app, 8);
         let gap = scale(app, 10);
         let line_h = scale(app, app.font_px) + scale(app, 3);
         let vpad = scale(app, 3);
-        let col1 = app.grid_col1;
+        let col1 = app.col1;
         let col2x = pad + col1 + gap;
         let col2 = app.buf_w - col2x - pad;
+        let lab1 = app.lab1;
+        let lab2 = app.lab2;
 
-        draw_cell(app, &app.down_w, color(C_DOWN), pad, vpad, col1, line_h);
-        draw_cell(app, &app.up_w, color(C_UP), pad, vpad + line_h, col1, line_h);
+        let down_lab = wide("↓");
+        let up_lab = wide("↑");
+        let cpu_lab = wide("C");
+        let mem_lab = wide("M");
+
+        draw_cell(app, &down_lab, color(C_DOWN), pad, vpad, lab1, line_h);
+        draw_cell(
+            app,
+            &app.down_txt,
+            color(C_DOWN),
+            pad + lab1,
+            vpad,
+            col1 - lab1,
+            line_h,
+        );
+        draw_cell(app, &up_lab, color(C_UP), pad, vpad + line_h, lab1, line_h);
+        draw_cell(
+            app,
+            &app.up_txt,
+            color(C_UP),
+            pad + lab1,
+            vpad + line_h,
+            col1 - lab1,
+            line_h,
+        );
         if app.cfg.show_cpu {
-            draw_cell(app, &app.cpu_w, color(C_AUX), col2x, vpad, col2, line_h);
+            draw_cell(app, &cpu_lab, color(C_AUX), col2x, vpad, lab2, line_h);
             draw_cell(
                 app,
-                &app.mem_w,
+                &app.cpu_txt,
+                color(C_AUX),
+                col2x + lab2,
+                vpad,
+                col2 - lab2,
+                line_h,
+            );
+            draw_cell(
+                app,
+                &mem_lab,
                 color(C_AUX),
                 col2x,
                 vpad + line_h,
-                col2,
+                lab2,
+                line_h,
+            );
+            draw_cell(
+                app,
+                &app.mem_txt,
+                color(C_AUX),
+                col2x + lab2,
+                vpad + line_h,
+                col2 - lab2,
                 line_h,
             );
         }
@@ -479,60 +546,81 @@ pub fn paint(hwnd: HWND) {
 
 pub fn on_timer() {
     let app = app();
-    let mut changed = false;
-
-    if !app.paused {
-        let (d, u) = app.sampler.sample(&app.cfg.ifaces, &mut app.totals);
-        app.down_bps = d;
-        app.up_bps = u;
-        changed |= refresh_text(app);
-    }
+    let (d, u) = app.sampler.sample(&app.cfg.ifaces);
+    app.down_bps = d;
+    app.up_bps = u;
+    let mut changed = refresh_text(app);
 
     if app.cfg.show_cpu {
         sample_aux(app);
         changed |= refresh_text(app);
     }
 
-    if changed {
+    if changed && app.visible {
         // 尺寸是固定的，只需要重画，不需要重新布局
         render(app);
     }
+}
 
-    keep_on_top(app);
+pub fn on_fast_timer() {
+    let app = app();
+    unsafe {
+        // 全屏视频/全屏游戏盖住这块屏幕时藏起来：不能在任务栏之上压住全屏画面。
+        if foreground_fullscreen(app.hwnd) {
+            if app.visible {
+                ShowWindow(app.hwnd, SW_HIDE);
+                app.visible = false;
+            }
+            return;
+        }
 
-    if app.cfg.snap {
-        follow_taskbar(app);
+        if !app.visible {
+            render(app);
+            if show_above_taskbar(app) {
+                app.visible = true;
+            }
+            return;
+        }
+
+        // 任务栏移动/分辨率变化时跟着走；任务栏暂时消失（explorer 重启）就先藏起来。
+        if !sync_position(app) {
+            ShowWindow(app.hwnd, SW_HIDE);
+            app.visible = false;
+            return;
+        }
+
+        keep_on_top(app);
     }
 }
 
 fn refresh_text(app: &mut App) -> bool {
     let mut changed = false;
 
-    let d = wide(&format!("↓ {}", net::fmt_rate(app.down_bps)));
-    let u = wide(&format!("↑ {}", net::fmt_rate(app.up_bps)));
-    if d != app.down_w {
-        app.down_w = d;
+    let d = wide(&format!("{}", net::fmt_rate(app.down_bps)));
+    let u = wide(&format!("{}", net::fmt_rate(app.up_bps)));
+    if d != app.down_txt {
+        app.down_txt = d;
         changed = true;
     }
-    if u != app.up_w {
-        app.up_w = u;
+    if u != app.up_txt {
+        app.up_txt = u;
         changed = true;
     }
 
     if app.cfg.show_cpu {
-        let c = wide(&format!("C {:.0}%", app.cpu_pct));
-        if c != app.cpu_w {
-            app.cpu_w = c;
+        let c = wide(&format!("{:.0}%", app.cpu_pct));
+        if c != app.cpu_txt {
+            app.cpu_txt = c;
             changed = true;
         }
-        let m = wide(&format!("M {:.0}%", app.mem_pct));
-        if m != app.mem_w {
-            app.mem_w = m;
+        let m = wide(&format!("{:.0}%", app.mem_pct));
+        if m != app.mem_txt {
+            app.mem_txt = m;
             changed = true;
         }
-    } else if !app.cpu_w.is_empty() {
-        app.cpu_w.clear();
-        app.mem_w.clear();
+    } else if !app.cpu_txt.is_empty() {
+        app.cpu_txt.clear();
+        app.mem_txt.clear();
         changed = true;
     }
 
@@ -568,7 +656,7 @@ fn sample_aux(app: &mut App) {
 }
 
 /// 任务栏本身也是 topmost，点它一下就会把自己提到最上面，把我们的小窗压到下面。
-/// 每个 tick 检查一次 Z 序：只要任务栏跑到了我们上面，就重新提回顶层。
+/// 每个快 tick 检查一次 Z 序：只要任务栏跑到了我们上面，就重新提回顶层。
 fn keep_on_top(app: &App) {
     unsafe {
         let tb_cls = wide("Shell_TrayWnd");
@@ -595,35 +683,51 @@ fn keep_on_top(app: &App) {
     }
 }
 
-fn follow_taskbar(app: &mut App) {
-    unsafe {
-        let (x, y) = snap_pos(app, app.buf_w, app.buf_h);
-        let mut r: RECT = std::mem::zeroed();
-        GetWindowRect(app.hwnd, &mut r);
-        if r.left != x || r.top != y {
-            SetWindowPos(
-                app.hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+/// 前台窗口是否正以全屏方式覆盖小窗所在的那块屏幕（全屏视频、全屏游戏、任务视图等）。
+/// 任务栏、桌面等 explorer 窗口和本进程自己的窗口不算。
+unsafe fn foreground_fullscreen(hwnd: HWND) -> bool {
+    let fg = GetForegroundWindow();
+    if fg.is_null() || fg == hwnd || IsIconic(fg) != 0 {
+        return false;
     }
+
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(fg, &mut pid);
+    if pid == std::process::id() {
+        return false;
+    }
+    match class_name(fg).as_str() {
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW" => return false,
+        _ => {}
+    }
+
+    let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    if mon != MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) {
+        return false;
+    }
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(mon, &mut mi) == 0 {
+        return false;
+    }
+
+    // 用窗口矩形（含不可见边框）判断是否盖满整块屏幕：最大化窗口的矩形止于工作区，
+    // 不会盖住任务栏那一条，所以不会误判。
+    let mut fr: RECT = std::mem::zeroed();
+    if GetWindowRect(fg, &mut fr) == 0 {
+        return false;
+    }
+    let m = mi.rcMonitor;
+    fr.left <= m.left && fr.top <= m.top && fr.right >= m.right && fr.bottom >= m.bottom
 }
 
-pub fn on_moved() {
-    unsafe {
-        let app = app();
-        let mut r: RECT = std::mem::zeroed();
-        GetWindowRect(app.hwnd, &mut r);
-        app.cfg.x = r.left;
-        app.cfg.y = r.top;
-        app.cfg.snap = false;
-        app.cfg.save();
+unsafe fn class_name(h: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32);
+    if n <= 0 {
+        return String::new();
     }
+    String::from_utf16_lossy(&buf[..n as usize])
 }
 
 pub fn on_dpi_changed() {
@@ -639,53 +743,22 @@ pub fn on_dpi_changed() {
 pub fn relayout_and_redraw() {
     let app = app();
     layout(app);
-    render(app);
-    unsafe {
-        InvalidateRect(app.hwnd, std::ptr::null(), 0);
-    }
-}
-
-// ---------------------------------------------------------------- 左键：点击 vs 拖动
-
-pub fn on_press(hwnd: HWND, x: i32, y: i32) {
-    let app = app();
-    app.pressed = true;
-    app.dragging = false;
-    app.press_x = x;
-    app.press_y = y;
-    unsafe {
-        SetCapture(hwnd);
-    }
-}
-
-pub fn on_drag_check(hwnd: HWND, x: i32, y: i32) {
-    let app = app();
-    if !app.pressed || app.dragging {
-        return;
-    }
-    if (x - app.press_x).abs() > 4 || (y - app.press_y).abs() > 4 {
-        app.dragging = true;
+    if app.visible {
+        render(app);
         unsafe {
-            ReleaseCapture();
-            // 交给系统做窗口拖动
-            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
+            show_above_taskbar(app);
         }
     }
 }
 
-pub fn on_release(x: i32, y: i32) {
+// ---------------------------------------------------------------- 左键点击
+
+pub fn on_mouse_up(x: i32, y: i32) {
     let app = app();
-    if !app.pressed {
+    if x < 0 || y < 0 || x >= app.buf_w || y >= app.buf_h {
         return;
     }
-    app.pressed = false;
-    unsafe {
-        ReleaseCapture();
-    }
-    if !app.dragging {
-        on_click(x, y);
-    }
-    app.dragging = false;
+    on_click(x, y);
 }
 
 /// 点左列（网速）→ 进程 + I/O，按此刻较高的那个方向排序
@@ -694,7 +767,7 @@ fn on_click(x: i32, y: i32) {
     let app = app();
     let pad = scale(app, 8);
     let gap = scale(app, 10);
-    let col2x = pad + app.grid_col1 + gap;
+    let col2x = pad + app.col1 + gap;
 
     // 点四宫格的哪一格，就用哪个指标作为默认排序
     let top = y < app.buf_h / 2;
@@ -712,12 +785,6 @@ fn on_click(x: i32, y: i32) {
     procs::open(key);
 }
 
-pub fn reset_totals() {
-    let app = app();
-    app.totals = (0, 0);
-    refresh_text(app);
-}
-
 // ---------------------------------------------------------------- 菜单
 
 pub fn show_menu() {
@@ -726,14 +793,6 @@ pub fn show_menu() {
         SetForegroundWindow(app.hwnd);
 
         let menu = CreatePopupMenu();
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            ID_PAUSE,
-            wide(if app.paused { "继续统计" } else { "暂停统计" }).as_ptr(),
-        );
-        AppendMenuW(menu, MF_STRING, ID_RESET, wide("重置累计").as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
 
         // 字号
         let font_menu = CreatePopupMenu();
@@ -756,12 +815,6 @@ pub fn show_menu() {
             cpu_flags |= MF_CHECKED;
         }
         AppendMenuW(menu, cpu_flags, ID_CPU, wide("显示 C / M").as_ptr());
-
-        let mut snap_flags = MF_STRING;
-        if app.cfg.snap {
-            snap_flags |= MF_CHECKED;
-        }
-        AppendMenuW(menu, snap_flags, ID_SNAP, wide("吸附任务栏").as_ptr());
 
         // 统计网卡
         let adapters = net::list_adapters();
@@ -828,18 +881,10 @@ unsafe fn handle_cmd(cmd: usize, adapters: &[(u64, String)]) {
     let app = app();
 
     match cmd {
-        ID_PAUSE => app.paused = !app.paused,
-        ID_RESET => reset_totals(),
         ID_AUTOSTART => {
             app.cfg.autostart = !app.cfg.autostart;
             set_autostart(app.cfg.autostart);
             app.cfg.save();
-        }
-        ID_SNAP => {
-            app.cfg.snap = !app.cfg.snap;
-            app.cfg.save();
-            layout(app);
-            render(app);
         }
         ID_CPU => {
             app.cfg.show_cpu = !app.cfg.show_cpu;
@@ -847,6 +892,9 @@ unsafe fn handle_cmd(cmd: usize, adapters: &[(u64, String)]) {
             refresh_text(app);
             layout(app);
             render(app);
+            if app.visible {
+                show_above_taskbar(app);
+            }
         }
         ID_EXIT => {
             DestroyWindow(app.hwnd);
@@ -860,6 +908,9 @@ unsafe fn handle_cmd(cmd: usize, adapters: &[(u64, String)]) {
                 app.cfg.save();
                 layout(app);
                 render(app);
+                if app.visible {
+                    show_above_taskbar(app);
+                }
             } else if i >= ID_NIC_BASE && i < ID_NIC_BASE + adapters.len() {
                 let luid = adapters[i - ID_NIC_BASE].0;
                 if app.cfg.ifaces.is_empty() {

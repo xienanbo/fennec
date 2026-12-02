@@ -73,8 +73,8 @@ impl Sampler {
         }
     }
 
-    /// 返回 (下载 B/s, 上传 B/s)，同时把本次增量累加进 totals。
-    pub fn sample(&mut self, filter: &[u64], totals: &mut (u64, u64)) -> (f64, f64) {
+    /// 返回 (下载 B/s, 上传 B/s)
+    pub fn sample(&mut self, filter: &[u64]) -> (f64, f64) {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f64().max(0.001);
         self.last = now;
@@ -108,8 +108,6 @@ impl Sampler {
 
         // 新插上的网卡下一轮才开始计数，避免把一整天流量算成 1 秒
         self.prev = next;
-        totals.0 = totals.0.saturating_add(d_in);
-        totals.1 = totals.1.saturating_add(d_out);
         (d_in as f64 / dt, d_out as f64 / dt)
     }
 }
@@ -127,20 +125,5 @@ pub fn fmt_rate(bps: f64) -> String {
         format!("{:.1} MB/s", bps / MB)
     } else {
         format!("{:.2} GB/s", bps / GB)
-    }
-}
-
-/// 累计流量（本次运行）
-pub fn fmt_total(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let b = bytes as f64;
-    if b < MB {
-        format!("{:.0} KB", b / KB)
-    } else if b < GB {
-        format!("{:.1} MB", b / MB)
-    } else {
-        format!("{:.2} GB", b / GB)
     }
 }
