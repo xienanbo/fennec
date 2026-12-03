@@ -10,6 +10,10 @@ pub struct Config {
     pub show_cpu: bool, // 是否显示 CPU/内存
     pub autostart: bool,
     pub ifaces: Vec<u64>, // 选中的网卡 LUID；空 = 全部
+
+    pub update_check: bool,       // 每次启动检查更新
+    pub update_skip_version: String, // 用户选择跳过的版本
+    pub update_api: String,       // 覆盖检查地址（仅用于测试）
 }
 
 impl Default for Config {
@@ -20,6 +24,9 @@ impl Default for Config {
             show_cpu: false,
             autostart: false,
             ifaces: Vec::new(),
+            update_check: true,
+            update_skip_version: String::new(),
+            update_api: String::new(),
         }
     }
 }
@@ -58,6 +65,9 @@ impl Config {
                         .filter_map(|s| u64::from_str_radix(s.trim(), 16).ok())
                         .collect();
                 }
+                "update_check" => c.update_check = v == "1" || v == "true",
+                "update_skip_version" => c.update_skip_version = v.to_string(),
+                "update_api" => c.update_api = v.to_string(),
                 _ => {}
             }
         }
@@ -68,12 +78,15 @@ impl Config {
         let Some(path) = config_path() else { return };
         let ifaces: Vec<String> = self.ifaces.iter().map(|v| format!("{:X}", v)).collect();
         let text = format!(
-            "; Fennec 配置\nfont_px={}\nopacity={}\nshow_cpu={}\nautostart={}\nifaces={}\n",
+            "; Fennec 配置\nfont_px={}\nopacity={}\nshow_cpu={}\nautostart={}\nifaces={}\nupdate_check={}\nupdate_skip_version={}\nupdate_api={}\n",
             self.font_px,
             self.opacity,
             self.show_cpu as u8,
             self.autostart as u8,
-            ifaces.join(",")
+            ifaces.join(","),
+            self.update_check as u8,
+            self.update_skip_version,
+            self.update_api
         );
         let _ = std::fs::write(&path, text);
     }

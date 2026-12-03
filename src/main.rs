@@ -5,6 +5,7 @@ mod config;
 mod net;
 mod procs;
 mod ui;
+mod update;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{HBITMAP, HDC, HFONT, HGDIOBJ};
@@ -103,10 +104,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             PostQuitMessage(0);
             0
         }
+        _ if msg == update::WM_UPDATE_READY => {
+            update::handle_result(l as isize);
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, w, l),
     }
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    // 更新助手模式：在创建界面、单实例互斥量之前处理
+    if args.len() >= 2 && args[1] == "--apply-update" {
+        update::helper_main(&args[2..]);
+    }
+    if args.len() >= 2 && args[1] == "--check-update" {
+        update::cli_check();
+    }
+    if args.len() >= 2 && args[1] == "--download-update" {
+        update::cli_download();
+    }
     ui::run();
 }

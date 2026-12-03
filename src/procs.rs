@@ -11,8 +11,10 @@ use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
@@ -125,11 +127,14 @@ impl Peak {
     }
 }
 
-/// 单进程在时间窗口内的四项峰值，以及用于显示的名字/图标。
-struct PeakProc {
-    pid: u32,
+/// 一个应用（父进程组）在时间窗口内的四项峰值，以及用于显示的名字/图标。
+/// 峰值按组统计：每秒把整棵进程树的合计值压进队列，取窗口内的最大值，
+/// 所以卡片体现的是「哪个应用」而不是组里某个子进程。
+struct PeakGroup {
+    key: String,
     name: String,
     exe: String,
+    count: usize,
     seen: Instant,
     down: Peak,
     up: Peak,
@@ -147,8 +152,8 @@ enum Metric {
 
 struct TileData {
     caption: &'static str,
-    /// 峰值所属进程；0 = 该项没有数据
-    pid: u32,
+    /// 峰值所属应用（父进程组）的归并键；空 = 该项没有数据
+    key: String,
     name: String,
     exe: String,
     value: String,
@@ -293,55 +298,254 @@ unsafe fn read_one(pid: u32) -> Option<(u64, u64, u64, String, f64)> {
 
 const CLS: &str = "FennecProcs";
 
-const TILE_H: i32 = 70; // 顶部四张峰值卡片
-const HEAD_H: i32 = 26;
-const ROW_H: i32 = 24;
-const ROWS: i32 = 13;
-const FOOT_H: i32 = 40;
-const W: i32 = 670;
-
-const X_ICON: i32 = 8;
-const X_NAME: i32 = 30;
-// 组行：三角 + 图标 + 名字；展开后的成员行向右缩进
-const X_CHEV: i32 = 6;
-const X_ICON_GROUP: i32 = 20;
-const X_NAME_GROUP: i32 = 40;
-const X_ICON_MEMBER: i32 = 30;
-const X_NAME_MEMBER: i32 = 50;
-const W_NAME: i32 = 180;
-const X_PID: i32 = 244;
-const W_PID: i32 = 62;
-const X_DOWN: i32 = 310;
-const W_DOWN: i32 = 88;
-const X_UP: i32 = 402;
-const W_UP: i32 = 88;
-const X_CPU: i32 = 494;
-const W_CPU: i32 = 62;
-const X_MEM: i32 = 560;
-const W_MEM: i32 = 78;
+// 设计基准（96 DPI / 100% 缩放下的逻辑像素）。实际窗口按当前监视器 DPI 等比放大，
+// 默认尺寸还会参考工作区大小，详见 Layout::new / default_client_size。
+const BASE_W: i32 = 670;
+const BASE_TILE_H: i32 = 70; // 顶部四张峰值卡片
+const BASE_HEAD_H: i32 = 26;
+const BASE_ROW_H: i32 = 24;
+const BASE_FOOT_H: i32 = 40;
+const BASE_MIN_ROWS: i32 = 6;
 
 const IDX_KILL: usize = 1;
 const IDX_REFRESH: usize = 2;
-const IDX_CLOSE: usize = 3;
-const IDX_WINDOW: usize = 4;
+const IDX_WINDOW: usize = 3;
+
+/// 进程窗口的布局。所有尺寸都由当前 DPI 换算，行数由客户区高度算出来，
+/// 所以最大化 / 拖动到别的缩放比例显示器上都不会出现错位或大片空白。
+#[derive(Clone, Copy)]
+struct Layout {
+    dpi: u32,
+    tile_h: i32,
+    head_h: i32,
+    row_h: i32,
+    foot_h: i32,
+    rows: i32,
+    // 组行：三角 + 图标 + 名字；展开后的成员行向右缩进
+    x_chev: i32,
+    x_icon_group: i32,
+    x_name_group: i32,
+    x_icon_member: i32,
+    x_name_member: i32,
+    // 右侧数值列从窗口右缘往前排：窗口变宽时多出来的宽度全部给进程名列
+    x_pid: i32,
+    w_pid: i32,
+    x_down: i32,
+    w_down: i32,
+    x_up: i32,
+    w_up: i32,
+    x_cpu: i32,
+    w_cpu: i32,
+    x_mem: i32,
+    w_mem: i32,
+    icon_row: i32,
+    icon_tile: i32,
+    tile_margin: i32,
+    tile_gap: i32,
+    btn_y: i32,
+    btn_h: i32,
+    b1: (i32, i32),
+    b2: (i32, i32),
+    b3: (i32, i32),
+}
+
+impl Layout {
+    fn new(dpi: u32, cw: i32, ch: i32) -> Self {
+        let dpi = dpi.max(96);
+        let s = |v: i32| ((v * dpi as i32) + 48) / 96;
+        let tile_h = s(BASE_TILE_H);
+        let head_h = s(BASE_HEAD_H);
+        let row_h = s(BASE_ROW_H);
+        let foot_h = s(BASE_FOOT_H);
+        let rows = ((ch - tile_h - head_h - foot_h).max(row_h) / row_h).max(1);
+
+        let pad_r = s(32);
+        let gap = s(4);
+        let w_pid = s(62);
+        let w_down = s(88);
+        let w_up = s(88);
+        let w_cpu = s(62);
+        let w_mem = s(78);
+        let x_mem = cw - pad_r - w_mem;
+        let x_cpu = x_mem - gap - w_cpu;
+        let x_up = x_cpu - gap - w_up;
+        let x_down = x_up - gap - w_down;
+        let x_pid = x_down - gap - w_pid;
+
+        let btn_h = foot_h - s(16);
+        let btn_y = ch - foot_h + s(7);
+
+        Self {
+            dpi,
+            tile_h,
+            head_h,
+            row_h,
+            foot_h,
+            rows,
+            x_chev: s(6),
+            x_icon_group: s(20),
+            x_name_group: s(40),
+            x_icon_member: s(30),
+            x_name_member: s(50),
+            x_pid,
+            w_pid,
+            x_down,
+            w_down,
+            x_up,
+            w_up,
+            x_cpu,
+            w_cpu,
+            x_mem,
+            w_mem,
+            icon_row: s(16),
+            icon_tile: s(32),
+            tile_margin: s(8),
+            tile_gap: s(8),
+            btn_y,
+            btn_h,
+            b1: (s(10), s(100)),
+            b2: (s(118), s(92)),
+            b3: (s(218), s(104)),
+        }
+    }
+
+    fn s(&self, v: i32) -> i32 {
+        ((v * self.dpi as i32) + 48) / 96
+    }
+}
+
+/// 默认客户区尺寸：把监视器工作区换算成 96 DPI 逻辑像素后按比例取，
+/// 再按当前 DPI 换算回物理像素 —— 高分屏 / 高缩放下窗口不会显得一小块，
+/// 4K 100% 下也不会只有屏幕的六分之一。
+unsafe fn default_client_size(dpi: u32) -> (i32, i32) {
+    let host = crate::app().hwnd;
+    let mon = MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    let (work_w, work_h) = if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
+        (
+            (mi.rcWork.right - mi.rcWork.left) as f64,
+            (mi.rcWork.bottom - mi.rcWork.top) as f64,
+        )
+    } else {
+        (1920.0, 1040.0)
+    };
+
+    let d = dpi.max(96) as f64;
+    let work_dip_w = work_w * 96.0 / d;
+    let work_dip_h = work_h * 96.0 / d;
+    // 宽约 40% 工作区、高约 58% 工作区，夹在一个舒适区间内
+    let cw_dip = (work_dip_w * 0.40).clamp(760.0, 1320.0);
+    let ch_dip = (work_dip_h * 0.58).clamp(520.0, 900.0).min(work_dip_h - 48.0);
+    let to_px = |v: f64| (v * d / 96.0).round() as i32;
+    let cw = to_px(cw_dip).min(to_px(work_dip_w) - to_px(64.0));
+    let ch = to_px(ch_dip).min(to_px(work_dip_h) - to_px(48.0));
+    (cw.max(to_px(600.0)), ch.max(to_px(320.0)))
+}
+
+/// 图标资源（PNG 压缩的多尺寸 ICO）直接编进 exe，不依赖安装目录里另放文件。
+static APP_ICO: &[u8] = include_bytes!("../installer/Fennec.ico");
+
+fn ico_entry(b: &[u8], size: i32) -> Option<(&[u8], i32)> {
+    if b.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([b[4], b[5]]) as usize;
+    let mut best: Option<(usize, usize, i32)> = None; // (offset, bytes, dim)
+    for i in 0..count {
+        let o = 6 + i * 16;
+        if o + 16 > b.len() {
+            break;
+        }
+        let dim = match b[o] as i32 {
+            0 => 256,
+            w => w,
+        };
+        let n = u32::from_le_bytes([b[o + 8], b[o + 9], b[o + 10], b[o + 11]]) as usize;
+        let off = u32::from_le_bytes([b[o + 12], b[o + 13], b[o + 14], b[o + 15]]) as usize;
+        if off + n > b.len() {
+            continue;
+        }
+        let diff = (dim - size).abs();
+        if best.map_or(true, |(_, _, bd)| diff < bd) {
+            best = Some((off, n, dim));
+        }
+    }
+    best.map(|(off, n, dim)| (&b[off..off + n], dim))
+}
+
+unsafe fn load_app_icon(size: i32) -> HICON {
+    if size <= 0 {
+        return null_mut();
+    }
+    if let Some((bytes, dim)) = ico_entry(APP_ICO, size) {
+        let h = CreateIconFromResourceEx(
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            1, // fIcon
+            0x0003_0000,
+            dim,
+            dim,
+            0,
+        );
+        if !h.is_null() {
+            return h;
+        }
+    }
+    // 兜底：从 exe 同目录的 Fennec.ico 读（开发时 target/ 下没有，安装后有）
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("Fennec.ico");
+            if p.exists() {
+                let w = wide(&p.to_string_lossy());
+                let h = LoadImageW(
+                    null_mut(),
+                    w.as_ptr(),
+                    IMAGE_ICON,
+                    size,
+                    size,
+                    LR_LOADFROMFILE,
+                );
+                if !h.is_null() {
+                    return h;
+                }
+            }
+        }
+    }
+    null_mut()
+}
+
+/// Windows 11 深色标题栏，和自定义的深色客户区一致；老系统上调用失败无所谓。
+unsafe fn enable_dark_title(hwnd: HWND) {
+    let on: i32 = 1;
+    let p = &on as *const i32 as *const std::ffi::c_void;
+    DwmSetWindowAttribute(hwnd, 20, p, size_of::<i32>() as u32);
+    DwmSetWindowAttribute(hwnd, 19, p, size_of::<i32>() as u32);
+}
 
 const WINDOW_CHOICES: [u64; 3] = [1, 3, 5];
 
 struct View {
     hwnd: HWND,
+    dpi: u32,
+    lay: Layout,
+    hicon_small: HICON,
+    hicon_big: HICON,
     font: HFONT,
     font_small: HFONT,
     font_big: HFONT,
     memdc: HDC,
     membmp: HBITMAP,
     memold: HGDIOBJ,
+    buf_w: i32,
+    buf_h: i32,
     sampler: Sampler,
     groups: Vec<Group>,
     lines: Vec<Line>,
     /// 展开状态按组名记住，采样重建分组时不会丢
     expanded: HashSet<String>,
-    /// 各进程在时间窗口内的峰值；窗口关闭时随 View 一起释放
-    peaks: HashMap<u32, PeakProc>,
+    /// 各应用（父进程组）在时间窗口内的峰值；窗口关闭时随 View 一起释放
+    peaks: HashMap<String, PeakGroup>,
     /// 峰值统计窗口（分钟）：1 / 3 / 5
     window_min: u64,
     key: SortKey,
@@ -368,10 +572,24 @@ pub fn open(key: SortKey) {
         // 已经开着就复用：只换排序规则，不重建窗口
         let existing = FindWindowW(wide(CLS).as_ptr(), std::ptr::null());
         if !existing.is_null() {
+            if IsIconic(existing) != 0 {
+                ShowWindow(existing, SW_RESTORE);
+            }
             let v = view();
             v.key = key;
             v.asc = key == SortKey::Name;
             resort(v);
+            // 非置顶窗口：重新点小窗时把它提到普通窗口的顶层并激活；
+            // 若前台锁让 SetForegroundWindow 失败，至少也要抬到 Z 序最上面。
+            SetWindowPos(
+                existing,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
             SetForegroundWindow(existing);
             InvalidateRect(existing, std::ptr::null(), 0);
             return;
@@ -393,27 +611,37 @@ pub fn open(key: SortKey) {
         };
         RegisterClassW(&wc);
 
-        // 屏幕工作区正中
+        // 当前监视器的 DPI：窗口小窗就在任务栏上，取它所在显示器的缩放比例
+        let host = crate::app().hwnd;
+        let dpi = if host.is_null() {
+            96
+        } else {
+            GetDpiForWindow(host).max(96)
+        };
+
+        // 屏幕工作区正中，尺寸按工作区 + DPI 计算
         let mut wa: RECT = std::mem::zeroed();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0);
+        let (client_w, client_h) = default_client_size(dpi);
 
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-        let client_h = TILE_H + HEAD_H + ROW_H * ROWS + FOOT_H;
+        // 系统标准标题栏：左上角显示应用图标（WM_SETICON），右上角是最小化/最大化/关闭
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
         let mut rc = RECT {
             left: 0,
             top: 0,
-            right: W,
+            right: client_w,
             bottom: client_h,
         };
-        AdjustWindowRectEx(&mut rc, style, 0, WS_EX_TOPMOST);
+        AdjustWindowRectExForDpi(&mut rc, style, 0, 0, dpi);
         let win_w = rc.right - rc.left;
         let win_h = rc.bottom - rc.top;
         let x = wa.left + (wa.right - wa.left - win_w) / 2;
         let y = wa.top + (wa.bottom - wa.top - win_h) / 2;
 
         let title = wide("Fennec · 进程");
+        // 普通窗口的 Z 序：点谁谁到前面，不再强制置顶（任务栏小窗仍保持 topmost）
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST,
+            0,
             cls.as_ptr(),
             title.as_ptr(),
             style,
@@ -430,14 +658,32 @@ pub fn open(key: SortKey) {
             return;
         }
 
+        let icon_small = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+        let icon_big = GetSystemMetricsForDpi(SM_CXICON, dpi);
+        let hicon_small = load_app_icon(icon_small);
+        let hicon_big = load_app_icon(icon_big);
+        if !hicon_small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, hicon_small as LPARAM);
+        }
+        if !hicon_big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, hicon_big as LPARAM);
+        }
+        enable_dark_title(hwnd);
+
         let boxed = Box::new(View {
             hwnd,
+            dpi,
+            lay: Layout::new(dpi, client_w, client_h),
+            hicon_small,
+            hicon_big,
             font: null_mut(),
             font_small: null_mut(),
             font_big: null_mut(),
             memdc: null_mut(),
             membmp: null_mut(),
             memold: null_mut(),
+            buf_w: 0,
+            buf_h: 0,
             sampler: Sampler::new(),
             groups: Vec::new(),
             lines: Vec::new(),
@@ -456,31 +702,59 @@ pub fn open(key: SortKey) {
         VIEW = Box::into_raw(boxed);
 
         let v = view();
-        let face = wide("Microsoft YaHei UI");
-        v.font = CreateFontW(
-            -14, 0, 0, 0, 400, 0, 0, 0,
-            DEFAULT_CHARSET as u32, OUT_TT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
-            ANTIALIASED_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32,
-            face.as_ptr(),
-        );
-        v.font_small = CreateFontW(
-            -12, 0, 0, 0, 400, 0, 0, 0,
-            DEFAULT_CHARSET as u32, OUT_TT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
-            ANTIALIASED_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32,
-            face.as_ptr(),
-        );
-        v.font_big = CreateFontW(
-            -16, 0, 0, 0, 600, 0, 0, 0,
-            DEFAULT_CHARSET as u32, OUT_TT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
-            ANTIALIASED_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32,
-            face.as_ptr(),
-        );
+        make_fonts(v);
 
         refresh();
-        ShowWindow(hwnd, SW_SHOW);
+        // 不用 ShowWindow(SW_SHOW)：Windows 会拿启动进程时的 STARTUPINFO.wShowWindow
+        // 覆盖「进程内第一次 ShowWindow」的参数，从隐藏/最小化的宿主拉起时弹窗会以
+        // 最小化状态出现。SetWindowPos + SWP_SHOWWINDOW 不受这个规则影响。
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
         SetForegroundWindow(hwnd);
         SetTimer(hwnd, 1, 1000, None);
     }
+}
+
+/// 按 View 当前 DPI 重建三套字体（正文 / 小字 / 大数字）。
+/// 进程窗口是 per-monitor DPI aware 的，拖到不同缩放比例的显示器上要重新建。
+unsafe fn make_fonts(v: &mut View) {
+    if !v.font.is_null() {
+        DeleteObject(v.font as _);
+    }
+    if !v.font_small.is_null() {
+        DeleteObject(v.font_small as _);
+    }
+    if !v.font_big.is_null() {
+        DeleteObject(v.font_big as _);
+    }
+    let dpi = v.dpi.max(96);
+    let px = |v: i32| ((v * dpi as i32) + 48) / 96;
+    let face = wide("Microsoft YaHei UI");
+    v.font = CreateFontW(
+        -px(14), 0, 0, 0, 400, 0, 0, 0,
+        DEFAULT_CHARSET as u32, OUT_TT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
+        ANTIALIASED_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32,
+        face.as_ptr(),
+    );
+    v.font_small = CreateFontW(
+        -px(12), 0, 0, 0, 400, 0, 0, 0,
+        DEFAULT_CHARSET as u32, OUT_TT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
+        ANTIALIASED_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32,
+        face.as_ptr(),
+    );
+    v.font_big = CreateFontW(
+        -px(16), 0, 0, 0, 600, 0, 0, 0,
+        DEFAULT_CHARSET as u32, OUT_TT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
+        ANTIALIASED_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32,
+        face.as_ptr(),
+    );
 }
 
 fn cmp_rows(a: &ProcInfo, b: &ProcInfo, key: SortKey) -> std::cmp::Ordering {
@@ -740,7 +1014,7 @@ fn toggle_group(v: &mut View, gi: usize) {
     }
 }
 
-/// 按窗口裁剪所有已记录进程的峰值（已退出进程的峰值也会在窗口过期后丢掉）。
+/// 按窗口裁剪所有已记录应用的峰值（应用退出后峰值仍保留到窗口过期）。
 fn prune_peaks(v: &mut View) {
     let now = Instant::now();
     let window = Duration::from_secs(v.window_min * 60);
@@ -759,28 +1033,31 @@ fn prune_peaks(v: &mut View) {
     });
 }
 
-/// 把本次采样压进各进程的峰值队列。只在进程窗口打开、且列表自动刷新时调用。
-fn update_peaks(v: &mut View, samples: &[ProcInfo]) {
+/// 把各应用（父进程组）本次采样的合计值压进峰值队列。
+/// 只在进程窗口打开、且列表自动刷新时调用。
+fn update_peaks(v: &mut View) {
     let now = Instant::now();
     let window = Duration::from_secs(v.window_min * 60);
-    for p in samples {
-        let t = v.peaks.entry(p.pid).or_insert_with(|| PeakProc {
-            pid: p.pid,
-            name: p.name.clone(),
-            exe: p.exe.clone(),
+    for g in &v.groups {
+        let t = v.peaks.entry(g.key.clone()).or_insert_with(|| PeakGroup {
+            key: g.key.clone(),
+            name: g.name.clone(),
+            exe: g.exe.clone(),
+            count: g.members.len(),
             seen: now,
             down: Peak::new(),
             up: Peak::new(),
             cpu: Peak::new(),
             mem: Peak::new(),
         });
-        t.name = p.name.clone();
-        t.exe = p.exe.clone();
+        t.name = g.name.clone();
+        t.exe = g.exe.clone();
+        t.count = g.members.len();
         t.seen = now;
-        t.down.push(now, p.down_bps, window);
-        t.up.push(now, p.up_bps, window);
-        t.cpu.push(now, p.cpu, window);
-        t.mem.push(now, p.mem_mb, window);
+        t.down.push(now, g.down_bps, window);
+        t.up.push(now, g.up_bps, window);
+        t.cpu.push(now, g.cpu, window);
+        t.mem.push(now, g.mem_mb, window);
     }
     prune_peaks(v);
 }
@@ -788,19 +1065,20 @@ fn update_peaks(v: &mut View, samples: &[ProcInfo]) {
 fn refresh() {
     let v = view();
     let samples = v.sampler.sample();
-    update_peaks(v, &samples);
     build_groups(v, samples);
     sort_groups(v);
     rebuild_lines(v);
+    update_peaks(v);
 
     if v.sel != Sel::None {
         match selected_line(v) {
             Some(i) => {
                 let i = i as i32;
+                let rows = v.lay.rows.max(1);
                 if i < v.scroll {
                     v.scroll = i;
-                } else if i >= v.scroll + ROWS {
-                    v.scroll = i - ROWS + 1;
+                } else if i >= v.scroll + rows {
+                    v.scroll = i - rows + 1;
                 }
             }
             None => v.sel = Sel::None,
@@ -851,9 +1129,9 @@ unsafe fn icon_lookup(v: &mut View, exe: &str, big: bool) -> HICON {
     h
 }
 
-/// 在时间窗口内、所有进程里挑出该指标峰值最大的那个（并列时取最近一次峰值）。
-fn best_peak<'a>(v: &'a View, m: Metric) -> Option<(&'a PeakProc, f64)> {
-    let mut best: Option<(&'a PeakProc, f64, Instant)> = None;
+/// 在时间窗口内、所有应用（父进程组）里挑出该指标峰值最大的那个（并列时取最近一次峰值）。
+fn best_peak<'a>(v: &'a View, m: Metric) -> Option<(&'a PeakGroup, f64)> {
+    let mut best: Option<(&'a PeakGroup, f64, Instant)> = None;
     for t in v.peaks.values() {
         let p = match m {
             Metric::Down => &t.down,
@@ -878,8 +1156,13 @@ fn make_tile(v: &View, m: Metric, caption: &'static str, color: COLORREF) -> Til
     match best_peak(v, m) {
         Some((t, val)) if val > 0.0 => TileData {
             caption,
-            pid: t.pid,
-            name: t.name.clone(),
+            key: t.key.clone(),
+            // 多进程应用显示 "根进程名 (N)"，和列表里的父行一致
+            name: if t.count > 1 {
+                format!("{} ({})", t.name, t.count)
+            } else {
+                t.name.clone()
+            },
             exe: t.exe.clone(),
             value: match m {
                 Metric::Down | Metric::Up => crate::net::fmt_rate(val),
@@ -890,7 +1173,7 @@ fn make_tile(v: &View, m: Metric, caption: &'static str, color: COLORREF) -> Til
         },
         _ => TileData {
             caption,
-            pid: 0,
+            key: String::new(),
             name: "—".to_string(),
             exe: String::new(),
             value: "—".to_string(),
@@ -915,11 +1198,26 @@ unsafe fn draw(v: &mut View) {
     GetClientRect(v.hwnd, &mut rc);
     let w = rc.right;
     let h = rc.bottom;
+    if w <= 0 || h <= 0 {
+        EndPaint(v.hwnd, &ps);
+        return;
+    }
 
-    if v.memdc.is_null() {
+    // 尺寸 / DPI 会随最大化、跨屏拖动变化，每帧按当前客户区重算一次布局
+    let lay = Layout::new(v.dpi, w, h);
+    v.lay = lay;
+
+    if v.memdc.is_null() || v.buf_w != w || v.buf_h != h {
+        if !v.memdc.is_null() {
+            SelectObject(v.memdc, v.memold);
+            DeleteObject(v.membmp as _);
+            DeleteDC(v.memdc);
+        }
         v.memdc = CreateCompatibleDC(hdc);
         v.membmp = CreateCompatibleBitmap(hdc, w, h);
         v.memold = SelectObject(v.memdc, v.membmp as _);
+        v.buf_w = w;
+        v.buf_h = h;
     }
     let dc = v.memdc;
 
@@ -928,27 +1226,35 @@ unsafe fn draw(v: &mut View) {
     DeleteObject(bg as _);
     SetBkMode(dc, TRANSPARENT as i32);
 
-    // 顶部四张峰值卡片：图标 32px，一行四张
+    // 顶部四张峰值卡片：图标随 DPI 放大，一行四张。
+    // 选中任意成员时，也把所属应用的卡片一起框出来（选中联动父进程）。
     let tiles = current_tiles(v);
-    let sel_pid = match &v.sel {
-        Sel::Pid(p) => *p,
-        _ => 0,
+    let sel_key: Option<String> = match &v.sel {
+        Sel::Group(k) => Some(k.clone()),
+        Sel::Pid(pid) => v
+            .groups
+            .iter()
+            .find(|g| g.members.iter().any(|p| p.pid == *pid))
+            .map(|g| g.key.clone()),
+        Sel::None => None,
     };
-    let tm = 8;
-    let tg = 8;
+    let tm = lay.tile_margin;
+    let tg = lay.tile_gap;
     let tile_w = (w - tm * 2 - tg * 3) / 4;
+    let icon_tile = lay.icon_tile;
+    let txt_x = lay.s(52);
     for (i, t) in tiles.iter().enumerate() {
         let x = tm + i as i32 * (tile_w + tg);
         let card = RECT {
             left: x,
-            top: 2,
+            top: lay.s(2),
             right: x + tile_w,
-            bottom: TILE_H - 2,
+            bottom: lay.tile_h - lay.s(2),
         };
         let brush = CreateSolidBrush(rgb(36, 36, 40));
         FillRect(dc, &card, brush);
         DeleteObject(brush as _);
-        if sel_pid != 0 && t.pid == sel_pid {
+        if !t.key.is_empty() && sel_key.as_deref() == Some(t.key.as_str()) {
             let frame = CreateSolidBrush(rgb(80, 130, 190));
             FrameRect(dc, &card, frame);
             DeleteObject(frame as _);
@@ -956,18 +1262,28 @@ unsafe fn draw(v: &mut View) {
 
         let hicon = icon_for_big(v, &t.exe);
         if !hicon.is_null() {
-            DrawIconEx(dc, x + 10, 18, hicon, 32, 32, 0, null_mut(), 0x0003);
+            DrawIconEx(
+                dc,
+                x + lay.s(10),
+                (lay.tile_h - icon_tile) / 2,
+                hicon,
+                icon_tile,
+                icon_tile,
+                0,
+                null_mut(),
+                0x0003,
+            );
         }
 
         SelectObject(dc, v.font_small);
         SetTextColor(dc, rgb(150, 150, 158));
-        draw_text(dc, t.caption, x + 52, 2, tile_w - 58, 16);
+        draw_text(dc, t.caption, x + txt_x, lay.s(2), tile_w - txt_x - lay.s(6), lay.s(16));
         SelectObject(dc, v.font);
         SetTextColor(dc, rgb(238, 238, 244));
-        draw_text(dc, &t.name, x + 52, 16, tile_w - 58, 21);
+        draw_text(dc, &t.name, x + txt_x, lay.s(16), tile_w - txt_x - lay.s(6), lay.s(21));
         SelectObject(dc, v.font_big);
         SetTextColor(dc, t.color);
-        draw_text(dc, &t.value, x + 52, 37, tile_w - 58, 24);
+        draw_text(dc, &t.value, x + txt_x, lay.s(37), tile_w - txt_x - lay.s(6), lay.s(24));
     }
 
     // 表头
@@ -983,29 +1299,31 @@ unsafe fn draw(v: &mut View) {
             " ▼"
         }
     };
-    draw_text(dc, &format!("进程{}", arrow(SortKey::Name)), X_NAME_GROUP, TILE_H, W_NAME, HEAD_H);
-    draw_text(dc, &format!("PID{}", arrow(SortKey::Pid)), X_PID, TILE_H, W_PID, HEAD_H);
-    draw_text(dc, &format!("↓{}", arrow(SortKey::Down)), X_DOWN, TILE_H, W_DOWN, HEAD_H);
-    draw_text(dc, &format!("↑{}", arrow(SortKey::Up)), X_UP, TILE_H, W_UP, HEAD_H);
-    draw_text(dc, &format!("CPU%{}", arrow(SortKey::Cpu)), X_CPU, TILE_H, W_CPU, HEAD_H);
-    draw_text(dc, &format!("内存MB{}", arrow(SortKey::Mem)), X_MEM, TILE_H, W_MEM, HEAD_H);
+    let name_w = lay.x_pid - lay.x_name_group - lay.s(4);
+    draw_text(dc, &format!("进程{}", arrow(SortKey::Name)), lay.x_name_group, lay.tile_h, name_w, lay.head_h);
+    draw_text(dc, &format!("PID{}", arrow(SortKey::Pid)), lay.x_pid, lay.tile_h, lay.w_pid, lay.head_h);
+    draw_text(dc, &format!("↓{}", arrow(SortKey::Down)), lay.x_down, lay.tile_h, lay.w_down, lay.head_h);
+    draw_text(dc, &format!("↑{}", arrow(SortKey::Up)), lay.x_up, lay.tile_h, lay.w_up, lay.head_h);
+    draw_text(dc, &format!("CPU%{}", arrow(SortKey::Cpu)), lay.x_cpu, lay.tile_h, lay.w_cpu, lay.head_h);
+    draw_text(dc, &format!("内存MB{}", arrow(SortKey::Mem)), lay.x_mem, lay.tile_h, lay.w_mem, lay.head_h);
 
     SelectObject(dc, v.font);
 
     let n = v.lines.len() as i32;
-    let max_scroll = (n - ROWS).max(0);
+    let rows = lay.rows.max(1);
+    let max_scroll = (n - rows).max(0);
     if v.scroll > max_scroll {
         v.scroll = max_scroll;
     }
     let sel_idx = selected_line(v).map(|i| i as i32).unwrap_or(-1);
 
-    for r in 0..ROWS {
+    for r in 0..rows {
         let idx = r + v.scroll;
         if idx >= n {
             break;
         }
-        let y = TILE_H + HEAD_H + r * ROW_H;
-        let rowrect = RECT { left: 0, top: y, right: w, bottom: y + ROW_H };
+        let y = lay.tile_h + lay.head_h + r * lay.row_h;
+        let rowrect = RECT { left: 0, top: y, right: w, bottom: y + lay.row_h };
         if idx == sel_idx {
             let sel = CreateSolidBrush(rgb(45, 75, 110));
             FillRect(dc, &rowrect, sel);
@@ -1033,21 +1351,21 @@ unsafe fn draw(v: &mut View) {
                 draw_text(
                     dc,
                     if is_open { "▼" } else { "▶" },
-                    X_CHEV,
+                    lay.x_chev,
                     y,
-                    14,
-                    ROW_H,
+                    lay.s(14),
+                    lay.row_h,
                 );
 
                 let hicon = icon_for(v, &exe);
                 if !hicon.is_null() {
                     DrawIconEx(
                         dc,
-                        X_ICON_GROUP,
-                        y + (ROW_H - 16) / 2,
+                        lay.x_icon_group,
+                        y + (lay.row_h - lay.icon_row) / 2,
                         hicon,
-                        16,
-                        16,
+                        lay.icon_row,
+                        lay.icon_row,
                         0,
                         null_mut(),
                         0x0003,
@@ -1058,21 +1376,21 @@ unsafe fn draw(v: &mut View) {
                 draw_text(
                     dc,
                     &format!("{} ({})", name, count),
-                    X_NAME_GROUP,
+                    lay.x_name_group,
                     y,
-                    X_PID - X_NAME_GROUP - 4,
-                    ROW_H,
+                    name_w,
+                    lay.row_h,
                 );
                 // 组没有单一 PID，PID 列留空
 
                 SetTextColor(dc, rgb(126, 214, 140));
-                draw_text(dc, &crate::net::fmt_rate(down), X_DOWN, y, W_DOWN, ROW_H);
+                draw_text(dc, &crate::net::fmt_rate(down), lay.x_down, y, lay.w_down, lay.row_h);
                 SetTextColor(dc, rgb(240, 176, 88));
-                draw_text(dc, &crate::net::fmt_rate(up), X_UP, y, W_UP, ROW_H);
+                draw_text(dc, &crate::net::fmt_rate(up), lay.x_up, y, lay.w_up, lay.row_h);
                 SetTextColor(dc, rgb(150, 190, 235));
-                draw_text(dc, &format!("{:.1}", cpu), X_CPU, y, W_CPU, ROW_H);
+                draw_text(dc, &format!("{:.1}", cpu), lay.x_cpu, y, lay.w_cpu, lay.row_h);
                 SetTextColor(dc, rgb(190, 160, 220));
-                draw_text(dc, &format!("{:.1}", mem), X_MEM, y, W_MEM, ROW_H);
+                draw_text(dc, &format!("{:.1}", mem), lay.x_mem, y, lay.w_mem, lay.row_h);
             }
             // 组内成员：展开后缩进显示
             Line::Member(gi, mi) => {
@@ -1090,42 +1408,52 @@ unsafe fn draw(v: &mut View) {
                     )
                 };
                 let (ix, nx) = if multi {
-                    (X_ICON_MEMBER, X_NAME_MEMBER)
+                    (lay.x_icon_member, lay.x_name_member)
                 } else {
-                    (X_ICON_GROUP, X_NAME_GROUP)
+                    (lay.x_icon_group, lay.x_name_group)
                 };
 
                 let hicon = icon_for(v, &exe);
                 if !hicon.is_null() {
-                    DrawIconEx(dc, ix, y + (ROW_H - 16) / 2, hicon, 16, 16, 0, null_mut(), 0x0003);
+                    DrawIconEx(
+                        dc,
+                        ix,
+                        y + (lay.row_h - lay.icon_row) / 2,
+                        hicon,
+                        lay.icon_row,
+                        lay.icon_row,
+                        0,
+                        null_mut(),
+                        0x0003,
+                    );
                 }
 
                 SetTextColor(dc, rgb(226, 226, 232));
-                draw_text(dc, &name, nx, y, X_PID - nx - 4, ROW_H);
+                draw_text(dc, &name, nx, y, lay.x_pid - nx - lay.s(4), lay.row_h);
                 SetTextColor(dc, rgb(150, 150, 158));
-                draw_text(dc, &pid.to_string(), X_PID, y, W_PID, ROW_H);
+                draw_text(dc, &pid.to_string(), lay.x_pid, y, lay.w_pid, lay.row_h);
 
                 SetTextColor(dc, rgb(126, 214, 140));
-                draw_text(dc, &crate::net::fmt_rate(down), X_DOWN, y, W_DOWN, ROW_H);
+                draw_text(dc, &crate::net::fmt_rate(down), lay.x_down, y, lay.w_down, lay.row_h);
                 SetTextColor(dc, rgb(240, 176, 88));
-                draw_text(dc, &crate::net::fmt_rate(up), X_UP, y, W_UP, ROW_H);
+                draw_text(dc, &crate::net::fmt_rate(up), lay.x_up, y, lay.w_up, lay.row_h);
                 SetTextColor(dc, rgb(150, 190, 235));
-                draw_text(dc, &format!("{:.1}", cpu), X_CPU, y, W_CPU, ROW_H);
+                draw_text(dc, &format!("{:.1}", cpu), lay.x_cpu, y, lay.w_cpu, lay.row_h);
                 SetTextColor(dc, rgb(190, 160, 220));
-                draw_text(dc, &format!("{:.1}", mem), X_MEM, y, W_MEM, ROW_H);
+                draw_text(dc, &format!("{:.1}", mem), lay.x_mem, y, lay.w_mem, lay.row_h);
             }
         }
     }
 
-    // 底部按钮
-    let by = h - FOOT_H + 7;
-    let bh = FOOT_H - 16;
-    button(dc, v, IDX_KILL, 10, by, 100, bh, "结束进程", true);
+    // 底部按钮（右上角已有系统的最小化/最大化/关闭，这里不再放自定义关闭按钮）
+    let (b1x, b1w) = lay.b1;
+    let (b2x, b2w) = lay.b2;
+    let (b3x, b3w) = lay.b3;
+    button(dc, v, IDX_KILL, b1x, lay.btn_y, b1w, lay.btn_h, "结束进程", true);
     let toggle_label = if v.auto { "停止刷新" } else { "继续刷新" };
-    button(dc, v, IDX_REFRESH, 118, by, 92, bh, toggle_label, false);
+    button(dc, v, IDX_REFRESH, b2x, lay.btn_y, b2w, lay.btn_h, toggle_label, false);
     let win_label = format!("窗口 {} 分钟", v.window_min);
-    button(dc, v, IDX_WINDOW, 218, by, 104, bh, &win_label, false);
-    button(dc, v, IDX_CLOSE, w - 90, by, 80, bh, "关闭", false);
+    button(dc, v, IDX_WINDOW, b3x, lay.btn_y, b3w, lay.btn_h, &win_label, false);
 
     BitBlt(hdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
     EndPaint(v.hwnd, &ps);
@@ -1160,46 +1488,51 @@ unsafe fn button(dc: HDC, v: &View, id: usize, x: i32, y: i32, w: i32, h: i32, l
 }
 
 unsafe fn button_at(v: &View, x: i32, y: i32) -> usize {
-    let mut rc: RECT = std::mem::zeroed();
-    GetClientRect(v.hwnd, &mut rc);
-    let by = rc.bottom - FOOT_H + 7;
-    let bh = FOOT_H - 16;
-    if y < by || y > by + bh {
+    let lay = &v.lay;
+    if y < lay.btn_y || y > lay.btn_y + lay.btn_h {
         return 0;
     }
-    if x >= 10 && x <= 110 { return IDX_KILL; }
-    if x >= 118 && x <= 210 { return IDX_REFRESH; }
-    if x >= 218 && x <= 322 { return IDX_WINDOW; }
-    if x >= rc.right - 90 && x <= rc.right - 10 { return IDX_CLOSE; }
+    let hit = |b: (i32, i32)| x >= b.0 && x <= b.0 + b.1;
+    if hit(lay.b1) {
+        return IDX_KILL;
+    }
+    if hit(lay.b2) {
+        return IDX_REFRESH;
+    }
+    if hit(lay.b3) {
+        return IDX_WINDOW;
+    }
     0
 }
 
 /// 表头命中：返回点中的排序键
-fn header_at(x: i32, y: i32) -> Option<SortKey> {
-    let y = y - TILE_H;
-    if y < 0 || y >= HEAD_H {
+fn header_at(v: &View, x: i32, y: i32) -> Option<SortKey> {
+    let lay = &v.lay;
+    let y = y - lay.tile_h;
+    if y < 0 || y >= lay.head_h {
         return None;
     }
-    if x >= X_NAME && x < X_PID { return Some(SortKey::Name); }
-    if x >= X_PID && x < X_DOWN { return Some(SortKey::Pid); }
-    if x >= X_DOWN && x < X_UP { return Some(SortKey::Down); }
-    if x >= X_UP && x < X_CPU { return Some(SortKey::Up); }
-    if x >= X_CPU && x < X_MEM { return Some(SortKey::Cpu); }
-    if x >= X_MEM { return Some(SortKey::Mem); }
+    if x < lay.x_pid { return Some(SortKey::Name); }
+    if x < lay.x_down { return Some(SortKey::Pid); }
+    if x < lay.x_up { return Some(SortKey::Down); }
+    if x < lay.x_cpu { return Some(SortKey::Up); }
+    if x < lay.x_mem { return Some(SortKey::Cpu); }
+    if x < lay.x_mem + lay.w_mem { return Some(SortKey::Mem); }
     None
 }
 
 /// 顶部四张卡片的命中测试：返回卡片下标。
 fn tile_at(v: &View, x: i32, y: i32) -> Option<usize> {
-    if y < 0 || y >= TILE_H {
+    let lay = &v.lay;
+    if y < 0 || y >= lay.tile_h {
         return None;
     }
     let mut rc: RECT = unsafe { std::mem::zeroed() };
     unsafe {
         GetClientRect(v.hwnd, &mut rc);
     }
-    let tm = 8;
-    let tg = 8;
+    let tm = lay.tile_margin;
+    let tg = lay.tile_gap;
     let tile_w = (rc.right - tm * 2 - tg * 3) / 4;
     if tile_w <= 0 {
         return None;
@@ -1215,42 +1548,36 @@ fn tile_at(v: &View, x: i32, y: i32) -> Option<usize> {
     Some(i as usize)
 }
 
-fn pid_alive(v: &View, pid: u32) -> bool {
-    v.groups
-        .iter()
-        .any(|g| g.members.iter().any(|p| p.pid == pid))
-}
-
-/// 选中某个进程；如果它在折叠的组里就自动展开，并滚动到那一行。
-fn select_pid(v: &mut View, pid: u32) {
-    for gi in 0..v.groups.len() {
-        if v.groups[gi].members.iter().any(|p| p.pid == pid) {
-            if v.groups[gi].members.len() > 1 {
-                let key = v.groups[gi].key.clone();
-                if v.expanded.insert(key) {
-                    rebuild_lines(v);
-                }
-            }
-            v.sel = Sel::Pid(pid);
-            if let Some(i) = selected_line(v) {
-                let i = i as i32;
-                if i < v.scroll {
-                    v.scroll = i;
-                } else if i >= v.scroll + ROWS {
-                    v.scroll = i - ROWS + 1;
-                }
-            }
-            return;
+/// 选中卡片对应的应用（父进程组）：多进程组选中组标题行，单进程组选中该进程行；
+/// 并把它滚动到可见区域。
+fn select_group(v: &mut View, key: &str) -> bool {
+    let Some(gi) = v.groups.iter().position(|g| g.key == key) else {
+        return false;
+    };
+    if v.groups[gi].members.len() > 1 {
+        v.sel = Sel::Group(key.to_string());
+    } else {
+        v.sel = Sel::Pid(v.groups[gi].members[0].pid);
+    }
+    if let Some(i) = selected_line(v) {
+        let i = i as i32;
+        let rows = v.lay.rows.max(1);
+        if i < v.scroll {
+            v.scroll = i;
+        } else if i >= v.scroll + rows {
+            v.scroll = i - rows + 1;
         }
     }
+    true
 }
 
 unsafe fn row_at(v: &View, y: i32) -> i32 {
-    if y < TILE_H + HEAD_H {
+    let lay = &v.lay;
+    if y < lay.tile_h + lay.head_h {
         return -1;
     }
-    let r = (y - TILE_H - HEAD_H) / ROW_H;
-    if r < 0 || r >= ROWS {
+    let r = (y - lay.tile_h - lay.head_h) / lay.row_h.max(1);
+    if r < 0 || r >= lay.rows {
         return -1;
     }
     let idx = r + v.scroll;
@@ -1341,6 +1668,17 @@ fn kill_selected() {
         return;
     }
 
+    // 卡片是按应用聚合的：结束的进程可能只是组内成员，所以清掉受影响应用的全部峰值
+    let affected: HashSet<String> = targets
+        .iter()
+        .filter_map(|(pid, _)| {
+            v.groups
+                .iter()
+                .find(|g| g.members.iter().any(|p| p.pid == *pid))
+                .map(|g| g.key.clone())
+        })
+        .collect();
+
     let mut ok = 0usize;
     for (pid, _) in &targets {
         unsafe {
@@ -1363,21 +1701,79 @@ fn kill_selected() {
             );
         }
     } else {
-        // 用户主动结束的进程，把它的峰值也从卡片统计里清掉
-        for (pid, _) in &targets {
-            v.peaks.remove(pid);
+        // 用户主动结束的进程，把它所属应用的峰值也从卡片统计里清掉
+        for key in &affected {
+            v.peaks.remove(key);
         }
     }
     refresh();
 }
 
+unsafe fn min_track_size(dpi: u32) -> (i32, i32) {
+    let dpi = dpi.max(96);
+    let s = |v: i32| ((v * dpi as i32) + 48) / 96;
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: s(BASE_W),
+        bottom: s(BASE_TILE_H + BASE_HEAD_H + BASE_ROW_H * BASE_MIN_ROWS + BASE_FOOT_H),
+    };
+    AdjustWindowRectExForDpi(&mut rc, style, 0, 0, dpi);
+    (rc.right - rc.left, rc.bottom - rc.top)
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // CreateWindowExW 期间（WM_NCCREATE / WM_SIZE / WM_GETMINMAXINFO 等）VIEW 还没建立，
+    // 这些消息直接交给系统默认处理，避免空指针。
+    if VIEW.is_null() {
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
     match msg {
         WM_PAINT => {
             draw(view());
             0
         }
         WM_ERASEBKGND => 1,
+        // 最大化 / 还原 / DPI 变化后重算布局与行数
+        WM_SIZE => {
+            let v = view();
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            v.lay = Layout::new(v.dpi, rc.right, rc.bottom);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_GETMINMAXINFO => {
+            let (mw, mh) = min_track_size(view().dpi);
+            let mmi = &mut *(l as *mut MINMAXINFO);
+            mmi.ptMinTrackSize.x = mw;
+            mmi.ptMinTrackSize.y = mh;
+            0
+        }
+        WM_DPICHANGED => {
+            let v = view();
+            let new_dpi = (w & 0xFFFF) as u32;
+            if new_dpi >= 96 {
+                v.dpi = new_dpi;
+            }
+            let suggested = &*(l as *const RECT);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            make_fonts(v);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            v.lay = Layout::new(v.dpi, rc.right, rc.bottom);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
         WM_TIMER => {
             if view().auto {
                 refresh();
@@ -1399,11 +1795,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             let y = ((l >> 16) & 0xFFFF) as i16 as i32;
             let v = view();
 
-            // 顶部峰值卡片：点一下选中对应进程（进程已退出就忽略）
+            // 顶部峰值卡片：点一下选中对应的应用（父进程组；应用已退出就忽略）
             if let Some(ti) = tile_at(v, x, y) {
-                let pid = current_tiles(v)[ti].pid;
-                if pid != 0 && pid_alive(v, pid) {
-                    select_pid(v, pid);
+                let key = current_tiles(v)[ti].key.clone();
+                if !key.is_empty() && select_group(v, &key) {
                     SetForegroundWindow(hwnd);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -1411,7 +1806,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             }
 
             // 表头：点哪列按哪列排，再点同一列切换升降序
-            if let Some(k) = header_at(x, y) {
+            if let Some(k) = header_at(v, x, y) {
                 if v.key == k {
                     v.asc = !v.asc;
                 } else {
@@ -1424,10 +1819,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             }
 
             let b = button_at(v, x, y);
-            if b == IDX_CLOSE {
-                DestroyWindow(hwnd);
-                return 0;
-            } else if b == IDX_REFRESH {
+            if b == IDX_REFRESH {
                 v.auto = !v.auto;
                 if v.auto {
                     refresh();
@@ -1452,7 +1844,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     match v.lines[r as usize] {
                         // 点组标题左边的三角：展开/折叠；点组标题其他地方：选中整组
                         Line::Group(gi) => {
-                            if x < X_ICON_GROUP {
+                            if x < v.lay.x_icon_group {
                                 toggle_group(v, gi);
                             } else {
                                 v.sel = Sel::Group(v.groups[gi].key.clone());
@@ -1474,7 +1866,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             let v = view();
             SetForegroundWindow(hwnd);
             // 卡片上双击不结束进程（单击已经选中），避免误杀
-            if y < TILE_H {
+            if y < v.lay.tile_h {
                 return 0;
             }
             let r = row_at(v, y);
@@ -1482,7 +1874,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             // 进程行上双击仍是结束进程
             if r >= 0 {
                 if let Line::Group(gi) = v.lines[r as usize] {
-                    if x >= X_ICON_GROUP {
+                    if x >= v.lay.x_icon_group {
                         toggle_group(v, gi);
                     }
                     return 0;
@@ -1528,6 +1920,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 if !h.is_null() {
                     DestroyIcon(*h);
                 }
+            }
+            if !v.hicon_small.is_null() {
+                DestroyIcon(v.hicon_small);
+            }
+            if !v.hicon_big.is_null() && v.hicon_big != v.hicon_small {
+                DestroyIcon(v.hicon_big);
             }
             VIEW = null_mut();
             let _ = Box::from_raw(v as *mut View);

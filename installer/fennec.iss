@@ -1,5 +1,8 @@
 #define MyAppName "Fennec"
-#define MyAppVersion "1.0.0"
+; 发布脚本用 ISCC /DMyAppVersion=x.y.z 覆盖；直接编译时用下面的默认值
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.0"
+#endif
 #define MyAppPublisher "xienanbo"
 #define MyAppURL "https://github.com/xienanbo/fennec"
 #define MyAppExeName "Fennec.exe"
@@ -27,8 +30,11 @@ PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
+; 静默升级时由 Fennec 先退出，助手等待互斥量释放后再启动安装器
+AppMutex=Fennec.SingleInstance
 CloseApplications=yes
-VersionInfoVersion=1.0.0.0
+RestartApplications=no
+VersionInfoVersion={#MyAppVersion}.0
 VersionInfoDescription=Fennec Setup
 
 [Languages]

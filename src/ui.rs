@@ -12,7 +12,7 @@ use windows_sys::Win32::System::Threading::{CreateMutexW, GetSystemTimes};
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::{app, net, procs, wide, App};
+use crate::{app, net, procs, update, wide, App};
 
 const CLASS_NAME: &str = "FennecWnd";
 pub const TIMER_ID: usize = 1; // 采样：1 秒
@@ -22,6 +22,7 @@ const FAST_TICK_MS: u32 = 250;
 const ID_AUTOSTART: usize = 1003;
 const ID_CPU: usize = 1005;
 const ID_EXIT: usize = 1006;
+const ID_UPDATE: usize = 1007;
 const ID_FONT_BASE: usize = 1100;
 const ID_NIC_BASE: usize = 1300;
 
@@ -143,6 +144,9 @@ pub fn run() {
         SetTimer(hwnd, TIMER_FAST_ID, FAST_TICK_MS, None);
         on_timer();
         on_fast_timer();
+
+        // 每次启动检查一次更新（后台线程，3 秒后开始，不阻塞界面）
+        update::start_startup_check(hwnd);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -847,6 +851,14 @@ pub fn show_menu() {
         AppendMenuW(menu, auto_flags, ID_AUTOSTART, wide("开机自启").as_ptr());
 
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_UPDATE,
+            wide(&format!("检查更新（当前 v{}）…", update::VERSION)).as_ptr(),
+        );
+
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, ID_EXIT, wide("退出").as_ptr());
 
         let mut pt: POINT = std::mem::zeroed();
@@ -899,6 +911,9 @@ unsafe fn handle_cmd(cmd: usize, adapters: &[(u64, String)]) {
         ID_EXIT => {
             DestroyWindow(app.hwnd);
             return;
+        }
+        ID_UPDATE => {
+            update::start_check(app.hwnd, true);
         }
         _ => {
             let i = cmd;
