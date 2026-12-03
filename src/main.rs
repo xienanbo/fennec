@@ -31,6 +31,8 @@ pub struct App {
 
     /// 窗口当前是否真的显示着（全屏时被藏起来）
     pub visible: bool,
+    /// 任务栏在屏幕左/右侧时为 true：四宫格改成单列紧凑布局
+    pub vertical: bool,
     pub dpi: u32,
 
     pub font: HFONT,

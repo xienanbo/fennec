@@ -1,6 +1,6 @@
 [package]
 name = "fennec"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "Fennec - 任务栏实时网速小窗"
 
@@ -17,6 +17,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Networking_WinHttp",
     "Win32_Security_Cryptography",
     "Win32_UI_Controls",
+    "Win32_UI_Accessibility",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_UI_Input_KeyboardAndMouse",

@@ -16,7 +16,9 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+};
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Shell::{
@@ -247,7 +249,7 @@ impl Sampler {
     }
 }
 
-/// 返回 (cpu100ns, read, write, exe路径, 工作集MB)
+/// 返回 (cpu100ns, read, write, exe路径, 私有工作集MB)
 unsafe fn read_one(pid: u32) -> Option<(u64, u64, u64, String, f64)> {
     let mut h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
     if h.is_null() {
@@ -275,10 +277,26 @@ unsafe fn read_one(pid: u32) -> Option<(u64, u64, u64, String, f64)> {
     }
 
     let mut mem = 0.0;
-    let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
-    pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-    if GetProcessMemoryInfo(h, &mut pmc, pmc.cb) != 0 {
-        mem = pmc.WorkingSetSize as f64 / (1024.0 * 1024.0);
+    // 任务管理器的“内存”列是私有工作集（PrivateWorkingSet），不是总工作集。
+    // 总工作集把共享的 DLL/映射页也算进去，比任务管理器大一个数量级。
+    let mut pmc2: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
+    pmc2.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+    let cb2 = pmc2.cb;
+    if GetProcessMemoryInfo(h, &mut pmc2 as *mut _ as *mut PROCESS_MEMORY_COUNTERS, cb2) != 0 {
+        let bytes = if pmc2.PrivateWorkingSetSize > 0 {
+            pmc2.PrivateWorkingSetSize
+        } else {
+            pmc2.WorkingSetSize
+        };
+        mem = bytes as f64 / (1024.0 * 1024.0);
+    } else {
+        // 老系统不支持 EX2 时退回总工作集
+        let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let cb = pmc.cb;
+        if GetProcessMemoryInfo(h, &mut pmc, cb) != 0 {
+            mem = pmc.WorkingSetSize as f64 / (1024.0 * 1024.0);
+        }
     }
 
     // 取可执行文件路径（用来找图标）
@@ -689,7 +707,7 @@ pub fn open(key: SortKey) {
             lines: Vec::new(),
             expanded: HashSet::new(),
             peaks: HashMap::new(),
-            window_min: 3,
+            window_min: 1,
             key,
             asc: key == SortKey::Name,
             sel: Sel::None,
@@ -1070,19 +1088,10 @@ fn refresh() {
     rebuild_lines(v);
     update_peaks(v);
 
-    if v.sel != Sel::None {
-        match selected_line(v) {
-            Some(i) => {
-                let i = i as i32;
-                let rows = v.lay.rows.max(1);
-                if i < v.scroll {
-                    v.scroll = i;
-                } else if i >= v.scroll + rows {
-                    v.scroll = i - rows + 1;
-                }
-            }
-            None => v.sel = Sel::None,
-        }
+    // 刷新只负责清掉已经消失的选中项，不再把选中项拉回视窗：
+    // 用户滚走之后应该能继续看别的行，方向由列表右上/右下的气泡提示。
+    if v.sel != Sel::None && selected_line(v).is_none() {
+        v.sel = Sel::None;
     }
 
     unsafe {
@@ -1445,6 +1454,36 @@ unsafe fn draw(v: &mut View) {
         }
     }
 
+    // 选中项被滚出视窗时，在列表右上/右下画一个方向气泡；
+    // 选中项回到视窗内自动消失。
+    if sel_idx >= 0 {
+        let above = sel_idx < v.scroll;
+        let below = sel_idx >= v.scroll + rows;
+        if above || below {
+            let bw = lay.s(26);
+            let bh = lay.s(36);
+            let margin = lay.s(10);
+            let x = w - bw - margin;
+            let list_top = lay.tile_h + lay.head_h;
+            let list_bottom = h - lay.foot_h;
+            let mut y = if above {
+                list_top + margin
+            } else {
+                list_bottom - bh - margin
+            };
+            if y + bh > list_bottom - margin {
+                y = (list_bottom - bh - margin).max(list_top + margin);
+            }
+            // 气泡内部放选中项的进程图标；进程没有 exe 路径时留纯色水滴
+            let exe = match v.lines[sel_idx as usize] {
+                Line::Group(gi) => v.groups[gi].exe.clone(),
+                Line::Member(gi, mi) => v.groups[gi].members[mi].exe.clone(),
+            };
+            let hicon = icon_for(v, &exe);
+            draw_dir_bubble(dc, x, y, bw, bh, above, hicon);
+        }
+    }
+
     // 底部按钮（右上角已有系统的最小化/最大化/关闭，这里不再放自定义关闭按钮）
     let (b1x, b1w) = lay.b1;
     let (b2x, b2w) = lay.b2;
@@ -1457,6 +1496,48 @@ unsafe fn draw(v: &mut View) {
 
     BitBlt(hdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
     EndPaint(v.hwnd, &ps);
+}
+
+/// 列表右上/右下的水滴形方向气泡：尖端朝向选中项所在方向，内部放选中项的进程图标。
+/// 圆形身体 + 覆盖上半圆的三角尖端，同色无描边，合成一个完整水滴。
+/// 底色用选中行的高亮色，保持视觉一致。
+unsafe fn draw_dir_bubble(
+    dc: HDC,
+    x: i32,
+    y: i32,
+    bw: i32,
+    bh: i32,
+    up: bool,
+    icon: HICON,
+) {
+    let fill = CreateSolidBrush(rgb(45, 75, 110));
+    let old_brush = SelectObject(dc, fill);
+    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+
+    let circle_top = if up { y + bh - bw } else { y };
+    Ellipse(dc, x, circle_top, x + bw, circle_top + bw);
+
+    let cx = x + bw / 2;
+    let widest_y = circle_top + bw / 2;
+    let tip_y = if up { y } else { y + bh };
+    let pts = [
+        POINT { x: cx, y: tip_y },
+        POINT { x, y: widest_y },
+        POINT { x: x + bw, y: widest_y },
+    ];
+    Polygon(dc, pts.as_ptr(), 3);
+
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    DeleteObject(fill as _);
+
+    if !icon.is_null() {
+        // 图标塞进圆形身体里，留一圈选中色作为边框
+        let isz = bw * 7 / 10;
+        let ix = x + (bw - isz) / 2;
+        let iy = circle_top + (bw - isz) / 2;
+        DrawIconEx(dc, ix, iy, icon, isz, isz, 0, null_mut(), 0x0003);
+    }
 }
 
 unsafe fn draw_text(dc: HDC, s: &str, x: i32, y: i32, w: i32, h: i32) {

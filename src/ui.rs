@@ -9,6 +9,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetSystemTimes};
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -18,6 +19,9 @@ const CLASS_NAME: &str = "FennecWnd";
 pub const TIMER_ID: usize = 1; // 采样：1 秒
 pub const TIMER_FAST_ID: usize = 2; // 位置跟随 / 全屏遮挡检查：250 毫秒
 const FAST_TICK_MS: u32 = 250;
+
+/// 前台窗口切换钩子。用来在任务栏被点击时立刻把小窗提回任务栏上面。
+static mut WIN_EVENT_HOOK: HWINEVENTHOOK = std::ptr::null_mut();
 
 const ID_AUTOSTART: usize = 1003;
 const ID_CPU: usize = 1005;
@@ -111,6 +115,7 @@ pub fn run() {
             lab1: 0,
             lab2: 0,
             visible: false,
+            vertical: false,
             dpi,
             font: null_mut(),
             dst_dc: null_mut(),
@@ -133,8 +138,9 @@ pub fn run() {
         let px = app.font_px;
         set_font(app, px);
 
-        // 按内容算尺寸，再贴到任务栏托盘区
+        // 按内容算尺寸（含横排/竖排模式），再贴到任务栏托盘区
         layout(app);
+        refresh_text(app);
         render(app);
         if show_above_taskbar(app) {
             app.visible = true;
@@ -148,6 +154,18 @@ pub fn run() {
         // 每次启动检查一次更新（后台线程，3 秒后开始，不阻塞界面）
         update::start_startup_check(hwnd);
 
+        // 监听前台切换：点任务栏时它会被抬到 topmost 最上层，这里立刻把小窗提回去，
+        // 不用等下一次 250ms 的 Z 序检查。
+        WIN_EVENT_HOOK = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(on_foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -155,6 +173,10 @@ pub fn run() {
         }
 
         // 退出清理
+        if !WIN_EVENT_HOOK.is_null() {
+            UnhookWinEvent(WIN_EVENT_HOOK);
+            WIN_EVENT_HOOK = std::ptr::null_mut();
+        }
         KillTimer(hwnd, TIMER_ID);
         KillTimer(hwnd, TIMER_FAST_ID);
         let app = crate::app();
@@ -198,6 +220,11 @@ unsafe fn set_font(app: &mut App, px: i32) {
 
 pub fn layout(app: &mut App) {
     unsafe {
+        // 任务栏在左/右侧时改成单列紧凑布局；找不到任务栏就沿用上一次的方向。
+        if let Some(info) = taskbar_info() {
+            app.vertical = info.vertical;
+        }
+
         let screen = GetDC(null_mut());
         SelectObject(screen, app.font as _);
 
@@ -211,22 +238,33 @@ pub fn layout(app: &mut App) {
             GetTextExtentPoint32W(screen, t.as_ptr(), (t.len() - 1) as i32, &mut sz);
             sz.cx
         };
-        let sp = m(" ");
-        let lab1 = m("↓").max(m("↑")) + sp;
-        let col1 = lab1 + m("888.8 MB/s");
-        let lab2 = m("C").max(m("M")) + sp;
-        let col2 = lab2 + m("100%");
 
-        let pad = scale(app, 8);
-        let gap = scale(app, 10);
         let line_h = scale(app, app.font_px) + scale(app, 3);
-        let vpad = scale(app, 3);
 
-        let mut w = pad * 2 + col1;
-        if app.cfg.show_cpu {
-            w += gap + col2;
-        }
-        let h = line_h * 2 + vpad * 2;
+        let (w, h, col1, lab1, lab2) = if app.vertical {
+            // 竖排单列：上、下、C、M，数值不带箭头/小数/`/s`，整行居中。
+            let pad = scale(app, 4);
+            let vpad = scale(app, 2);
+            let rate_w = m("999 MB");
+            let lab2 = m("C").max(m("M")) + m(" ");
+            let col = rate_w.max(lab2 + m("100%"));
+            let rows = if app.cfg.show_cpu { 4 } else { 2 };
+            (pad * 2 + col, line_h * rows + vpad * 2, col, 0, lab2)
+        } else {
+            let pad = scale(app, 8);
+            let gap = scale(app, 10);
+            let vpad = scale(app, 3);
+            let sp = m(" ");
+            let lab1 = m("↓").max(m("↑")) + sp;
+            let col1 = lab1 + m("888.8 MB/s");
+            let lab2 = m("C").max(m("M")) + sp;
+            let col2 = lab2 + m("100%");
+            let mut w = pad * 2 + col1;
+            if app.cfg.show_cpu {
+                w += gap + col2;
+            }
+            (w, line_h * 2 + vpad * 2, col1, lab1, lab2)
+        };
 
         app.col1 = col1;
         app.lab1 = lab1;
@@ -250,18 +288,83 @@ pub fn layout(app: &mut App) {
     }
 }
 
-/// 按任务栏托盘区算窗口左上角。窗口右边缘正好落在"显示隐藏的图标"三角按钮的左边，
-/// 三角按钮内部的图标左右各留一个边距（scale 8），小窗右侧也留同样的边距，
-/// 所以「小窗 ↔ 三角」和「三角 ↔ 第一个托盘图标」的视觉间距一致。
-unsafe fn taskbar_pos(app: &App) -> Option<(i32, i32)> {
+// ---------------------------------------------------------------- 任务栏探测
+
+#[derive(Clone, Copy)]
+struct TaskbarInfo {
+    tb: RECT,
+    tray: RECT,
+    /// 任务栏在屏幕左侧或右侧
+    vertical: bool,
+    /// 任务按钮是否居中排列（Win11 默认）
+    centered: bool,
+}
+
+unsafe fn child_rect(parent: HWND, class: &str) -> Option<RECT> {
+    let cls = wide(class);
+    let h = FindWindowExW(parent, null_mut(), cls.as_ptr(), std::ptr::null());
+    if h.is_null() {
+        return None;
+    }
+    let mut r: RECT = std::mem::zeroed();
+    if GetWindowRect(h, &mut r) == 0 || r.right <= r.left || r.bottom <= r.top {
+        return None;
+    }
+    Some(r)
+}
+
+/// 任务按钮区域（MSTaskSwWClass）。Win11 上它是 Shell_TrayWnd 的直接子窗口，
+/// 部分版本包在 ReBarWindow32 里，两种都试一下。
+unsafe fn task_list_rect(tb: HWND) -> Option<RECT> {
+    if let Some(r) = child_rect(tb, "MSTaskSwWClass") {
+        return Some(r);
+    }
+    let rebar_cls = wide("ReBarWindow32");
+    let rebar = FindWindowExW(tb, null_mut(), rebar_cls.as_ptr(), std::ptr::null());
+    if rebar.is_null() {
+        None
+    } else {
+        child_rect(rebar, "MSTaskSwWClass")
+    }
+}
+
+/// 读注册表里的任务栏图标对齐设置：1=居中，0=居左。
+/// 老系统没有这个值（任务栏只能居左），返回 None 交给几何位置推断。
+unsafe fn taskbar_al_centered() -> Option<bool> {
+    let sub = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
+    let mut hkey: HKEY = null_mut();
+    if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) != 0 {
+        return None;
+    }
+    let name = wide("TaskbarAl");
+    let mut ty: u32 = 0;
+    let mut cb: u32 = 4;
+    let mut val: u32 = 0;
+    let r = RegQueryValueExW(
+        hkey,
+        name.as_ptr(),
+        std::ptr::null_mut(),
+        &mut ty,
+        &mut val as *mut u32 as *mut u8,
+        &mut cb,
+    );
+    RegCloseKey(hkey);
+    if r == 0 && ty == REG_DWORD && cb >= 4 {
+        Some(val != 0)
+    } else {
+        None
+    }
+}
+
+unsafe fn taskbar_info() -> Option<TaskbarInfo> {
     let tb_cls = wide("Shell_TrayWnd");
     let tb = FindWindowW(tb_cls.as_ptr(), std::ptr::null());
     if tb.is_null() || IsWindowVisible(tb) == 0 {
         return None;
     }
-    let mut r: RECT = std::mem::zeroed();
-    GetWindowRect(tb, &mut r);
-    if r.right - r.left < 40 || r.bottom - r.top < 20 {
+    let mut tr: RECT = std::mem::zeroed();
+    GetWindowRect(tb, &mut tr);
+    if tr.right - tr.left < 40 || tr.bottom - tr.top < 20 {
         return None;
     }
 
@@ -276,22 +379,68 @@ unsafe fn taskbar_pos(app: &App) -> Option<(i32, i32)> {
         return None;
     }
 
-    let horizontal = (r.right - r.left) > (r.bottom - r.top);
-    if horizontal {
-        if nr.left <= r.left || nr.left >= r.right {
-            return None;
-        }
-        let x = nr.left - app.buf_w;
-        let y = r.top + (r.bottom - r.top - app.buf_h) / 2;
-        Some((x.max(r.left), y))
+    let vertical = (tr.bottom - tr.top) > (tr.right - tr.left);
+    let centered = if vertical {
+        false
     } else {
-        if nr.top <= r.top || nr.top >= r.bottom {
-            return None;
+        match taskbar_al_centered() {
+            Some(v) => v,
+            None => {
+                // 没有注册表设置（Win10）时看开始按钮离左边有多远：
+                // Win10 图标只能居左，开始按钮贴着左边；Win11 早期版本居中，会留出大片空白。
+                let start = child_rect(tb, "Start");
+                let tasklist = task_list_rect(tb);
+                match start {
+                    Some(r) => r.left - tr.left > (tr.bottom - tr.top) * 3 / 2,
+                    None => match tasklist {
+                        Some(r) => r.left - tr.left > (tr.bottom - tr.top) * 3 / 2,
+                        None => false,
+                    },
+                }
+            }
         }
-        let x = r.left + (r.right - r.left - app.buf_w) / 2;
-        let y = nr.top - app.buf_h;
-        Some((x, y.max(r.top)))
+    };
+
+    Some(TaskbarInfo {
+        tb: tr,
+        tray: nr,
+        vertical,
+        centered,
+    })
+}
+
+/// 按任务栏给窗口定位。
+/// - 横向任务栏：图标居左 → 贴在托盘左侧（原策略）；图标居中 → 停在任务栏最左侧。
+/// - 竖排任务栏：窗口排成一列，贴着托盘上方。
+fn place(info: &TaskbarInfo, buf_w: i32, buf_h: i32, dpi: u32) -> (i32, i32) {
+    let s = |v: i32| (v * dpi as i32) / 96;
+    let tw = info.tb.right - info.tb.left;
+    let th = info.tb.bottom - info.tb.top;
+
+    if info.vertical {
+        let x = info.tb.left + (tw - buf_w) / 2;
+        let tray_is_low = info.tray.top + info.tray.bottom >= info.tb.top + info.tb.bottom;
+        let y = if tray_is_low {
+            (info.tray.top - buf_h).max(info.tb.top)
+        } else {
+            info.tray.bottom.min(info.tb.bottom - buf_h)
+        };
+        return (x, y);
     }
+
+    let y = info.tb.top + (th - buf_h) / 2;
+    if info.centered {
+        // 图标居中时按钮组整体在中间，小窗直接停在任务栏最左侧
+        return (info.tb.left + s(4), y);
+    }
+
+    let x = (info.tray.left - buf_w).max(info.tb.left);
+    (x, y)
+}
+
+unsafe fn taskbar_pos(app: &App) -> Option<(i32, i32)> {
+    let info = taskbar_info()?;
+    Some(place(&info, app.buf_w, app.buf_h, app.dpi))
 }
 
 /// 只有在位置/尺寸真的变了才调用 SetWindowPos。
@@ -431,6 +580,155 @@ unsafe fn draw_cell(
     }
 }
 
+unsafe fn measure_text(app: &App, text: &[u16]) -> i32 {
+    if text.len() <= 1 || app.mask_dc.is_null() {
+        return 0;
+    }
+    let mut sz: SIZE = std::mem::zeroed();
+    GetTextExtentPoint32W(
+        app.mask_dc,
+        text.as_ptr(),
+        (text.len() - 1) as i32,
+        &mut sz,
+    );
+    sz.cx
+}
+
+/// 整行水平居中
+unsafe fn draw_centered(app: &App, text: &[u16], col: COLORREF, y: i32, h: i32) {
+    let w = measure_text(app, text);
+    if w <= 0 {
+        return;
+    }
+    let x = (app.buf_w - w) / 2;
+    draw_cell(app, text, col, x, y, w, h);
+}
+
+/// 「C 45%」这种标签+数值的行，整体水平居中；label_w 是标签列占位宽度
+unsafe fn draw_labelled_row(
+    app: &App,
+    label: &[u16],
+    value: &[u16],
+    col: COLORREF,
+    label_w: i32,
+    y: i32,
+    h: i32,
+) {
+    let lw = measure_text(app, label);
+    let vw = measure_text(app, value);
+    if lw <= 0 || vw <= 0 {
+        return;
+    }
+    let x = (app.buf_w - (label_w + vw)) / 2;
+    draw_cell(app, label, col, x, y, lw, h);
+    draw_cell(app, value, col, x + label_w, y, vw, h);
+}
+
+/// 任务栏在左/右侧：四行单列，上、下、C、M。网速不带箭头，靠颜色区分。
+unsafe fn render_vertical(app: &App) {
+    let line_h = scale(app, app.font_px) + scale(app, 3);
+    let vpad = scale(app, 2);
+    SelectObject(app.mask_dc, app.font as _);
+
+    let mut y = vpad;
+    draw_centered(app, &app.up_txt, color(C_UP), y, line_h);
+    y += line_h;
+    draw_centered(app, &app.down_txt, color(C_DOWN), y, line_h);
+    y += line_h;
+    if app.cfg.show_cpu {
+        let cpu_lab = wide("C");
+        let mem_lab = wide("M");
+        draw_labelled_row(
+            app,
+            &cpu_lab,
+            &app.cpu_txt,
+            color(C_AUX),
+            app.lab2,
+            y,
+            line_h,
+        );
+        y += line_h;
+        draw_labelled_row(
+            app,
+            &mem_lab,
+            &app.mem_txt,
+            color(C_AUX),
+            app.lab2,
+            y,
+            line_h,
+        );
+    }
+}
+
+/// 任务栏在顶部/底部：2×2 四宫格，左列 ↓/↑，右列 C/M。
+unsafe fn render_horizontal(app: &App) {
+    let pad = scale(app, 8);
+    let gap = scale(app, 10);
+    let line_h = scale(app, app.font_px) + scale(app, 3);
+    let vpad = scale(app, 3);
+    let col1 = app.col1;
+    let col2x = pad + col1 + gap;
+    let col2 = app.buf_w - col2x - pad;
+    let lab1 = app.lab1;
+    let lab2 = app.lab2;
+
+    let down_lab = wide("↓");
+    let up_lab = wide("↑");
+    let cpu_lab = wide("C");
+    let mem_lab = wide("M");
+
+    draw_cell(app, &down_lab, color(C_DOWN), pad, vpad, lab1, line_h);
+    draw_cell(
+        app,
+        &app.down_txt,
+        color(C_DOWN),
+        pad + lab1,
+        vpad,
+        col1 - lab1,
+        line_h,
+    );
+    draw_cell(app, &up_lab, color(C_UP), pad, vpad + line_h, lab1, line_h);
+    draw_cell(
+        app,
+        &app.up_txt,
+        color(C_UP),
+        pad + lab1,
+        vpad + line_h,
+        col1 - lab1,
+        line_h,
+    );
+    if app.cfg.show_cpu {
+        draw_cell(app, &cpu_lab, color(C_AUX), col2x, vpad, lab2, line_h);
+        draw_cell(
+            app,
+            &app.cpu_txt,
+            color(C_AUX),
+            col2x + lab2,
+            vpad,
+            col2 - lab2,
+            line_h,
+        );
+        draw_cell(
+            app,
+            &mem_lab,
+            color(C_AUX),
+            col2x,
+            vpad + line_h,
+            lab2,
+            line_h,
+        );
+        draw_cell(
+            app,
+            &app.mem_txt,
+            color(C_AUX),
+            col2x + lab2,
+            vpad + line_h,
+            col2 - lab2,
+            line_h,
+        );
+    }
+}
+
 pub fn render(app: &App) {
     unsafe {
         if app.dst_dc.is_null() {
@@ -444,71 +742,10 @@ pub fn render(app: &App) {
             *app.dst_bits.add(i * 4 + 3) = 1;
         }
 
-        // 四宫格：左列 ↓/↑，右列 C/M。标签列和数值列坐标都是常量，不随数值变化。
-        let pad = scale(app, 8);
-        let gap = scale(app, 10);
-        let line_h = scale(app, app.font_px) + scale(app, 3);
-        let vpad = scale(app, 3);
-        let col1 = app.col1;
-        let col2x = pad + col1 + gap;
-        let col2 = app.buf_w - col2x - pad;
-        let lab1 = app.lab1;
-        let lab2 = app.lab2;
-
-        let down_lab = wide("↓");
-        let up_lab = wide("↑");
-        let cpu_lab = wide("C");
-        let mem_lab = wide("M");
-
-        draw_cell(app, &down_lab, color(C_DOWN), pad, vpad, lab1, line_h);
-        draw_cell(
-            app,
-            &app.down_txt,
-            color(C_DOWN),
-            pad + lab1,
-            vpad,
-            col1 - lab1,
-            line_h,
-        );
-        draw_cell(app, &up_lab, color(C_UP), pad, vpad + line_h, lab1, line_h);
-        draw_cell(
-            app,
-            &app.up_txt,
-            color(C_UP),
-            pad + lab1,
-            vpad + line_h,
-            col1 - lab1,
-            line_h,
-        );
-        if app.cfg.show_cpu {
-            draw_cell(app, &cpu_lab, color(C_AUX), col2x, vpad, lab2, line_h);
-            draw_cell(
-                app,
-                &app.cpu_txt,
-                color(C_AUX),
-                col2x + lab2,
-                vpad,
-                col2 - lab2,
-                line_h,
-            );
-            draw_cell(
-                app,
-                &mem_lab,
-                color(C_AUX),
-                col2x,
-                vpad + line_h,
-                lab2,
-                line_h,
-            );
-            draw_cell(
-                app,
-                &app.mem_txt,
-                color(C_AUX),
-                col2x + lab2,
-                vpad + line_h,
-                col2 - lab2,
-                line_h,
-            );
+        if app.vertical {
+            render_vertical(app);
+        } else {
+            render_horizontal(app);
         }
 
         let pt_src = POINT { x: 0, y: 0 };
@@ -578,12 +815,26 @@ pub fn on_fast_timer() {
             return;
         }
 
+        // 任务栏方向改变（横排↔竖排）时窗口尺寸和内容格式都要重算
+        let vertical = taskbar_info().map(|i| i.vertical);
+        let mode_changed = matches!(vertical, Some(v) if v != app.vertical);
+
         if !app.visible {
+            if mode_changed {
+                layout(app);
+                refresh_text(app);
+            }
             render(app);
             if show_above_taskbar(app) {
                 app.visible = true;
             }
             return;
+        }
+
+        if mode_changed {
+            layout(app);
+            refresh_text(app);
+            render(app);
         }
 
         // 任务栏移动/分辨率变化时跟着走；任务栏暂时消失（explorer 重启）就先藏起来。
@@ -600,8 +851,13 @@ pub fn on_fast_timer() {
 fn refresh_text(app: &mut App) -> bool {
     let mut changed = false;
 
-    let d = wide(&format!("{}", net::fmt_rate(app.down_bps)));
-    let u = wide(&format!("{}", net::fmt_rate(app.up_bps)));
+    let fmt = if app.vertical {
+        net::fmt_rate_compact
+    } else {
+        net::fmt_rate
+    };
+    let d = wide(&format!("{}", fmt(app.down_bps)));
+    let u = wide(&format!("{}", fmt(app.up_bps)));
     if d != app.down_txt {
         app.down_txt = d;
         changed = true;
@@ -687,6 +943,43 @@ fn keep_on_top(app: &App) {
     }
 }
 
+/// 前台切换回调。点任务栏后 Windows 会把任务栏本身提到 topmost 最上层，小窗被压住，
+/// 直到下一次 250ms 的 keep_on_top 才恢复，看起来就是闪一下。任务栏拿到前台时
+/// 立刻把小窗提回去；切到其它窗口时顺手做一次普通检查。
+unsafe extern "system" fn on_foreground(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event != EVENT_SYSTEM_FOREGROUND || crate::APP.is_null() || hwnd.is_null() {
+        return;
+    }
+    let app = crate::app();
+    if app.hwnd.is_null() || hwnd == app.hwnd {
+        return;
+    }
+
+    let tb_cls = wide("Shell_TrayWnd");
+    let tb = FindWindowW(tb_cls.as_ptr(), std::ptr::null());
+    if !tb.is_null() && hwnd == tb {
+        SetWindowPos(
+            app.hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    } else {
+        keep_on_top(app);
+    }
+}
+
 /// 前台窗口是否正以全屏方式覆盖小窗所在的那块屏幕（全屏视频、全屏游戏、任务视图等）。
 /// 任务栏、桌面等 explorer 窗口和本进程自己的窗口不算。
 unsafe fn foreground_fullscreen(hwnd: HWND) -> bool {
@@ -769,6 +1062,23 @@ pub fn on_mouse_up(x: i32, y: i32) {
 /// 点右列（C/M）→ 进程 + CPU/内存，按此刻较高的那个指标排序
 fn on_click(x: i32, y: i32) {
     let app = app();
+
+    if app.vertical {
+        // 单列从上到下：上传、下载、C、M
+        let line_h = scale(app, app.font_px) + scale(app, 3);
+        let vpad = scale(app, 2);
+        let rows = if app.cfg.show_cpu { 4 } else { 2 };
+        let row = ((y - vpad).max(0) / line_h).min(rows - 1) as usize;
+        let key = match row {
+            0 => procs::SortKey::Up,
+            1 => procs::SortKey::Down,
+            2 => procs::SortKey::Cpu,
+            _ => procs::SortKey::Mem,
+        };
+        procs::open(key);
+        return;
+    }
+
     let pad = scale(app, 8);
     let gap = scale(app, 10);
     let col2x = pad + app.col1 + gap;
@@ -1001,5 +1311,73 @@ fn set_autostart(enable: bool) {
             RegDeleteValueW(hkey, name.as_ptr());
         }
         RegCloseKey(hkey);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
+        RECT {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        }
+    }
+
+    fn info(tb: RECT, tray: RECT, vertical: bool, centered: bool) -> TaskbarInfo {
+        TaskbarInfo {
+            tb,
+            tray,
+            vertical,
+            centered,
+        }
+    }
+
+    #[test]
+    fn horizontal_left_aligned_sits_left_of_tray() {
+        let i = info(
+            rect(0, 752, 1280, 800),
+            rect(844, 752, 1280, 800),
+            false,
+            false,
+        );
+        assert_eq!(place(&i, 150, 48, 96), (694, 752));
+    }
+
+    #[test]
+    fn horizontal_centered_sits_at_far_left() {
+        let i = info(
+            rect(0, 752, 1280, 800),
+            rect(844, 752, 1280, 800),
+            false,
+            true,
+        );
+        assert_eq!(place(&i, 150, 48, 96), (4, 752));
+    }
+
+    #[test]
+    fn vertical_taskbar_column_sits_above_tray() {
+        let i = info(
+            rect(0, 0, 48, 800),
+            rect(0, 700, 48, 800),
+            true,
+            false,
+        );
+        // 窗口宽 53 比任务栏 48 略宽，居中后两侧各有透明边距，文字仍然可见
+        assert_eq!(place(&i, 53, 126, 96), (-2, 574));
+    }
+
+    #[test]
+    fn vertical_taskbar_tray_at_top_puts_column_below() {
+        let i = info(
+            rect(0, 0, 48, 800),
+            rect(0, 0, 48, 100),
+            true,
+            false,
+        );
+        assert_eq!(place(&i, 53, 126, 96), (-2, 100));
     }
 }
