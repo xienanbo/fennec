@@ -1,4 +1,4 @@
-#define MyAppName "Fennec"
+﻿#define MyAppName "Fennec"
 ; 发布脚本用 ISCC /DMyAppVersion=x.y.z 覆盖；直接编译时用下面的默认值
 #ifndef MyAppVersion
   #define MyAppVersion "1.0.0"
@@ -16,7 +16,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
-DefaultDirName={autopf}\Fennec
+DefaultDirName={code:GetDefaultDir}
 DefaultGroupName=Fennec
 DisableProgramGroupPage=yes
 OutputDir=..\dist
@@ -30,19 +30,19 @@ PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
-; 静默升级时由 Fennec 先退出，助手等待互斥量释放后再启动安装器
-AppMutex=Fennec.SingleInstance
+; 不设置 AppMutex：它会让卸载器在启动时要求用户手动关闭程序。
+; 安装时由 CloseApplications 关闭占用文件的程序；卸载时由 [UninstallRun] 自动结束。
 CloseApplications=yes
 RestartApplications=no
 VersionInfoVersion={#MyAppVersion}.0
 VersionInfoDescription=Fennec Setup
 
 [Languages]
-Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional tasks:"; Flags: checkedonce
-Name: "autostart"; Description: "Start Fennec when I sign in"; GroupDescription: "Additional tasks:"; Flags: unchecked
+Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："; Flags: checkedonce
+Name: "autostart"; Description: "登录时启动 Fennec"; GroupDescription: "附加任务："; Flags: unchecked
 
 [Files]
 Source: "..\target\x86_64-pc-windows-gnu\release\fennec.exe"; DestDir: "{app}"; DestName: "Fennec.exe"; Flags: ignoreversion
@@ -56,9 +56,22 @@ Name: "{autodesktop}\Fennec"; Filename: "{app}\Fennec.exe"; IconFilename: "{app}
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Fennec"; ValueData: """{app}\Fennec.exe"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\Fennec.exe"; Description: "Launch Fennec"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Fennec.exe"; Description: "启动 Fennec"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+; 卸载时先结束正在运行的 Fennec，再清理自启项；两步都在删除文件之前执行
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden waituntilterminated; RunOnceId: "KillFennec"
+Filename: "{sys}\reg.exe"; Parameters: "delete ""HKCU\Software\Microsoft\Windows\CurrentVersion\Run"" /v Fennec /f"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAutostart"
 
 [Code]
+function GetDefaultDir(Param: String): String;
+begin
+  if DirExists('D:\') then
+    Result := 'D:\Program Files\Fennec'
+  else
+    Result := ExpandConstant('{autopf}\Fennec');
+end;
+
 procedure MigrateOldConfig();
 var
   OldFile, NewDir, NewFile: String;

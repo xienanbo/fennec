@@ -1,4 +1,4 @@
-﻿# 安装 Fennec 到 C:\Program Files\Fennec，建桌面快捷方式，注册开机自启
+﻿# 安装 Fennec 到 D:\Program Files\Fennec（没有 D: 时回退到 Program Files），建桌面快捷方式，注册开机自启
 # 同时把旧版 NetSpeedTray 的配置、自启项和快捷方式迁移过来并清理旧目录
 #Requires -RunAsAdministrator
 param(
@@ -13,7 +13,8 @@ Set-Location $PSScriptRoot
 $src = Join-Path $PSScriptRoot 'target\x86_64-pc-windows-gnu\release\fennec.exe'
 if (-not (Test-Path $src)) { throw "找不到编译产物，请先运行 build.ps1: $src" }
 
-$dest = Join-Path $env:ProgramFiles 'Fennec'
+$programRoot = if (Test-Path 'D:\') { 'D:\Program Files' } else { $env:ProgramFiles }
+$dest = Join-Path $programRoot 'Fennec'
 $exePath = Join-Path $dest 'Fennec.exe'
 $icoPath = Join-Path $dest 'Fennec.ico'
 $desktop = [Environment]::GetFolderPath('Desktop')
@@ -52,7 +53,7 @@ if (Test-Path $legacyDest) {
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 Copy-Item $src $exePath -Force
 
-# ---- 生成多尺寸图标（母版: assets\icon-512.png，白底不透明） ----
+# ---- 生成多尺寸图标（母版: assets\icon-512.png，保留圆角外透明） ----
 $iconSrc = Join-Path $PSScriptRoot 'assets\icon-512.png'
 if (-not (Test-Path $iconSrc)) { throw "找不到图标母版: $iconSrc" }
 & (Join-Path $PSScriptRoot 'tools\make-icon.ps1') -Png $iconSrc -OutFile $icoPath

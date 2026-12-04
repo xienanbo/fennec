@@ -25,8 +25,8 @@ M 68%
 大耳、尖脸和卷起的尾巴用一条连续的粗线概括，带柔和的高光、暖色反光和轻微投影；
 既保持“轻、快、只占一条任务栏”的轮廓，又能在 256px 下呈现一点立体质感。
 
-- **白底不透明**：图标是纯白 `#FFFFFF` 底（圆角磁贴），不使用透明通道；放在深色或浅色壁纸上
-  都不会出现黑边或半透明边缘。
+- **圆角磁贴、透明边角**：磁贴本身是白色圆角矩形，四角保留 SVG 的透明通道；标题栏、任务栏
+  和深色壁纸上都能看到圆角，不会被拍平成白色方块。
 - **3D 橙色线稿**：主色从亮橙 `#FF6C2A` 过渡到深橙 `#DE320E`，高光和阴影来自 SVG 里的
   渐变与光照滤镜；不是位图描边，缩放到任意尺寸都清晰。
 - **构图**：耳朵在上、尾巴在下，视觉重心居中；圆角磁贴四周留白由 SVG viewBox 统一控制。
@@ -35,19 +35,19 @@ M 68%
 | 用途 | 色值 |
 |---|---|
 | 高光 / 主色 / 暗部 | `#FF6C2A` / `#F8501C` / `#DE320E` |
-| 磁贴底色 | `#FFFFFF`（不透明，圆角） |
+| 磁贴底色 | `#FFFFFF`（圆角，四角透明） |
 | 磁贴边缘高光 | `#ECEFF4`（半透明） |
 
 图标资产与生成管线：
 
 ```
 assets/logo.svg         # 1024×1024 矢量母版（唯一源文件）
-assets/logo-source.png  # 1200px 白底 PNG（render-logo.ps1 生成）
-assets/icon-512.png     # 512px 安装图标（prepare-logo.ps1 生成）
+assets/logo-source.png  # 1200px 透明边角 PNG（render-logo.ps1 生成）
+assets/icon-512.png     # 512px 安装图标（prepare-logo.ps1 生成，保留 alpha）
 installer/Fennec.ico    # 16/24/32/48/64/128/256 多尺寸 ICO（make-icon.ps1 生成）
 tools/render-logo.ps1   # SVG -> 1200px PNG（构建期调用 Edge/Chrome，App 不依赖）
-tools/prepare-logo.ps1  # 1200px -> 512px，白底不透明
-tools/make-icon.ps1     # 512px -> 多尺寸 ICO
+tools/prepare-logo.ps1  # 1200px -> 512px，保留 alpha
+tools/make-icon.ps1     # 512px -> 多尺寸 ICO，保留 alpha
 ```
 
 `install.ps1` 会用 `assets/icon-512.png` 现生成多尺寸 ICO；App 和安装包都内嵌
@@ -174,18 +174,21 @@ fennec/
 ├── .cargo/config.toml      # 固定 GNU 工具链 + 工具链自带 rust-lld
 ├── .gitignore
 ├── build.ps1               # 编译，产物只写进 target/
-├── install.ps1             # 装到 C:\Program Files\Fennec（需管理员）
+├── install.ps1             # 装到 D:\Program Files\Fennec（无 D: 回退；需管理员）
 ├── installer/
 │   ├── fennec.iss          # Inno Setup 安装脚本
-│   └── Fennec.ico          # 安装/快捷方式图标
+│   ├── ChineseSimplified.isl # 安装器简体中文界面
+│   └── Fennec.ico          # 安装/快捷方式图标（圆角透明边角）
 ├── dist/
-│   └── Fennec-Setup-1.0.0.exe
+│   └── Fennec-Setup-1.1.2.exe
 ├── README.md
 ├── assets/
-│   ├── logo-source.png     # 1200px 白底线稿母版（已去水印）
-│   └── icon-512.png        # 512px 安装用图标（白底、不透明）
+│   ├── logo.svg            # 1024px 矢量母版
+│   ├── logo-source.png     # 1200px 透明边角 PNG
+│   └── icon-512.png        # 512px 安装用图标（保留 alpha）
 ├── tools/
-│   ├── prepare-logo.ps1    # 1200px -> 512px（白底归一）
+│   ├── render-logo.ps1     # SVG -> 1200px PNG
+│   ├── prepare-logo.ps1    # 1200px -> 512px（保留 alpha）
 │   ├── make-icon.ps1       # 512px -> 多尺寸 ICO
 │   └── release.ps1         # 版本号 -> 编译 -> Inno 打包 -> GitHub Release
 └── src/
@@ -197,9 +200,9 @@ fennec/
     └── config.rs           # %APPDATA%\Fennec\config.ini 读写
 ```
 
-修改图标：替换 `assets/logo-source.png`（1200px、白底）后运行 `tools\prepare-logo.ps1`
-重新生成 512px PNG；`install.ps1` 会自动把 PNG 转成多尺寸 ICO，也可以单独运行
-`tools\make-icon.ps1`。
+修改图标：改 `assets/logo.svg` 后依次运行 `tools\render-logo.ps1` → `tools\prepare-logo.ps1`
+→ `tools\make-icon.ps1`，生成 1200px PNG、512px PNG 和多尺寸 ICO；`install.ps1` 也会自动
+把 512px PNG 转成 ICO。
 
 ## 构建
 
@@ -220,20 +223,18 @@ fennec/
 
 ### 安装包（推荐）
 
-直接运行 `dist\Fennec-Setup-1.0.0.exe`：
+直接运行 `dist\Fennec-Setup-<version>.exe`：
 
-- 安装到 `C:\Program Files\Fennec`
+- 默认安装到 `D:\Program Files\Fennec`；没有 D: 盘时回退到系统 Program Files
+- 安装/卸载界面为简体中文
 - 创建开始菜单快捷方式，可选桌面快捷方式
 - 可选“登录时启动”（写入 HKCU Run）
+- 卸载时自动结束正在运行的 Fennec，并清理自启项，不需要手动退出程序
 - 检测到旧版 `%APPDATA%\NetSpeedTray\config.ini` 时迁移到 `%APPDATA%\Fennec\config.ini`
 - 自带卸载程序（设置 → 应用 → Fennec）
 - 未签名，SmartScreen 提示时选择“更多信息 → 仍要运行”
 
-SHA256：
-
-```text
-943C053A259EF00DB84D00FB0E57CEF20AF90989D6B26FD3A69F51537D396682
-```
+每个 Release 的 `Fennec-Setup.exe` 的 SHA-256 以 GitHub Release 页面/API 显示为准。
 
 ### 脚本安装（开发用）
 
@@ -247,7 +248,8 @@ SHA256：
 1. 停掉正在运行的 Fennec（以及旧版 NetSpeedTray）；
 2. 把旧版 `%APPDATA%\NetSpeedTray\config.ini` 迁移到 `%APPDATA%\Fennec\config.ini`（新配置不存在时）；
 3. 删除旧版的自启项、桌面快捷方式和 `C:\Program Files\NetSpeedTray` 目录；
-4. 把 `target\...\release\fennec.exe` 复制到 `C:\Program Files\Fennec\Fennec.exe`；
+4. 把 `target\...\release\fennec.exe` 复制到 `D:\Program Files\Fennec\Fennec.exe`
+   （没有 D: 盘时回退到系统 Program Files）；
 5. 从 `assets\icon-512.png` 生成 16–256 共 7 档的 `Fennec.ico`；
 6. 创建/更新桌面快捷方式 `Fennec.lnk`，并刷新图标缓存；
 7. 按需写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Fennec` 注册开机自启
@@ -266,22 +268,27 @@ SHA256：
 
 ### 重新生成安装包
 
-需要 Inno Setup 6：
+需要 Inno Setup 6；`installer\ChineseSimplified.isl` 必须随仓库一起保留：
 
 ```powershell
 ISCC.exe installer\fennec.iss
 ```
 
-输出 `dist\Fennec-Setup-<version>.exe`。
+输出 `dist\Fennec-Setup-<version>.exe`。安装器默认路径和中文界面在 `fennec.iss` 里配置。
 
 ## 卸载
+
+**安装包安装的版本**：设置 → 应用 → Fennec → 卸载。卸载器会自动结束正在运行的 Fennec
+并清理自启项，不需要先手动退出。
+
+**install.ps1 脚本安装的版本**（没有注册卸载器）：
 
 ```powershell
 # 1. 右键小窗 → 退出（或 Stop-Process -Name Fennec）
 # 2. 删除自启项
 Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name Fennec
 # 3. 删除程序目录（需要管理员）和桌面快捷方式
-Remove-Item 'C:\Program Files\Fennec' -Recurse -Force
+Remove-Item 'D:\Program Files\Fennec' -Recurse -Force
 Remove-Item "$env:USERPROFILE\Desktop\Fennec.lnk"
 # 4.（可选）删除配置
 Remove-Item "$env:APPDATA\Fennec" -Recurse -Force

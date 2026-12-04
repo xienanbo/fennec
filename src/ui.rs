@@ -51,8 +51,10 @@ pub fn run() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        // 单实例
-        let mtx_name = wide("Fennec.SingleInstance");
+        // 单实例。末尾的 .v2 是故意的：旧安装器的 unins000.dat 会保留
+        // AppMutex=Fennec.SingleInstance，升级后卸载器仍会检查旧名字；
+        // 改用新名字让旧检查失效，卸载自动结束交给 [UninstallRun] taskkill。
+        let mtx_name = wide("Fennec.SingleInstance.v2");
         let _mtx = CreateMutexW(null_mut(), TRUE, mtx_name.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;

@@ -1,5 +1,5 @@
 ﻿# 从 512px PNG 母版生成多尺寸 Windows ICO（16/24/32/48/64/128/256，PNG 条目）
-# 注意：近白像素会归一为纯白、alpha 置 255 —— Fennec 使用不透明白底
+# 注意：保留 PNG 的 alpha，圆角磁贴外的透明边角不会被填成白色方块
 # 用法: .\tools\make-icon.ps1 -Png .\assets\icon-512.png -OutFile .\Fennec.ico
 param(
     [Parameter(Mandatory = $true)][string]$Png,
@@ -16,7 +16,7 @@ $entries = @()
 foreach ($s in $sizes) {
     $bmp = New-Object System.Drawing.Bitmap $s, $s, ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.Clear([System.Drawing.Color]::White)
+    $g.Clear([System.Drawing.Color]::Transparent)
     $g.CompositingMode = [System.Drawing.Drawing2D.CompositingMode]::SourceOver
     $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
     $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
@@ -24,21 +24,6 @@ foreach ($s in $sizes) {
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
     $g.DrawImage($src, (New-Object System.Drawing.Rectangle 0, 0, $s, $s))
     $g.Dispose()
-
-    # 强制白底不透明：近白归一到纯白，alpha 全部置 255（边缘不留半透明）
-    $rect = New-Object System.Drawing.Rectangle 0, 0, $s, $s
-    $data = $bmp.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadWrite, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-    $len = [Math]::Abs($data.Stride) * $s
-    $buf = New-Object byte[] $len
-    [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $buf, 0, $len)
-    for ($i = 0; $i -lt $len; $i += 4) {
-        if ($buf[$i] -gt 240 -and $buf[$i + 1] -gt 240 -and $buf[$i + 2] -gt 240) {
-            $buf[$i] = 255; $buf[$i + 1] = 255; $buf[$i + 2] = 255
-        }
-        $buf[$i + 3] = 255
-    }
-    [System.Runtime.InteropServices.Marshal]::Copy($buf, 0, $data.Scan0, $len)
-    $bmp.UnlockBits($data)
 
     $ms = New-Object System.IO.MemoryStream
     $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
