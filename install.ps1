@@ -53,7 +53,7 @@ if (Test-Path $legacyDest) {
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 Copy-Item $src $exePath -Force
 
-# ---- 生成多尺寸图标（母版: assets\icon-512.png，保留圆角外透明） ----
+# ---- 生成多尺寸图标（母版: assets\icon-512.png，已裁到磁贴边缘满幅） ----
 $iconSrc = Join-Path $PSScriptRoot 'assets\icon-512.png'
 if (-not (Test-Path $iconSrc)) { throw "找不到图标母版: $iconSrc" }
 & (Join-Path $PSScriptRoot 'tools\make-icon.ps1') -Png $iconSrc -OutFile $icoPath

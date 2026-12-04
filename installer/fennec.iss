@@ -56,6 +56,8 @@ Name: "{autodesktop}\Fennec"; Filename: "{app}\Fennec.exe"; IconFilename: "{app}
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Fennec"; ValueData: """{app}\Fennec.exe"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
+; 安装完成后刷新 Explorer 图标缓存，避免桌面/开始菜单继续显示旧图标
+Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden waituntilterminated
 Filename: "{app}\Fennec.exe"; Description: "启动 Fennec"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]

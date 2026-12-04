@@ -29,7 +29,8 @@ M 68%
   和深色壁纸上都能看到圆角，不会被拍平成白色方块。
 - **3D 橙色线稿**：主色从亮橙 `#FF6C2A` 过渡到深橙 `#DE320E`，高光和阴影来自 SVG 里的
   渐变与光照滤镜；不是位图描边，缩放到任意尺寸都清晰。
-- **构图**：耳朵在上、尾巴在下，视觉重心居中；圆角磁贴四周留白由 SVG viewBox 统一控制。
+- **构图**：耳朵在上、尾巴在下，视觉重心居中。源文件保留外阴影留白；生成安装/桌面图标时
+  裁到磁贴边缘，满幅占满画布，桌面视觉大小和其它应用一致。
 - **矢量母版**：`assets/logo.svg` 是唯一源文件，PNG / ICO 都由它生成，不再需要手工裁切。
 
 | 用途 | 色值 |
@@ -42,11 +43,11 @@ M 68%
 
 ```
 assets/logo.svg         # 1024×1024 矢量母版（唯一源文件）
-assets/logo-source.png  # 1200px 透明边角 PNG（render-logo.ps1 生成）
-assets/icon-512.png     # 512px 安装图标（prepare-logo.ps1 生成，保留 alpha）
+assets/logo-source.png  # 1200px 母版（保留外阴影留白，render-logo.ps1 生成）
+assets/icon-512.png     # 512px 安装图标（裁到磁贴边缘，满幅，保留 alpha）
 installer/Fennec.ico    # 16/24/32/48/64/128/256 多尺寸 ICO（make-icon.ps1 生成）
 tools/render-logo.ps1   # SVG -> 1200px PNG（构建期调用 Edge/Chrome，App 不依赖）
-tools/prepare-logo.ps1  # 1200px -> 512px，保留 alpha
+tools/prepare-logo.ps1  # 1200px -> 裁掉透明边距 -> 512px，满幅
 tools/make-icon.ps1     # 512px -> 多尺寸 ICO，保留 alpha
 ```
 
@@ -184,11 +185,11 @@ fennec/
 ├── README.md
 ├── assets/
 │   ├── logo.svg            # 1024px 矢量母版
-│   ├── logo-source.png     # 1200px 透明边角 PNG
-│   └── icon-512.png        # 512px 安装用图标（保留 alpha）
+│   ├── logo-source.png     # 1200px 母版（含外阴影留白）
+│   └── icon-512.png        # 512px 图标（裁到磁贴边缘，满幅）
 ├── tools/
 │   ├── render-logo.ps1     # SVG -> 1200px PNG
-│   ├── prepare-logo.ps1    # 1200px -> 512px（保留 alpha）
+│   ├── prepare-logo.ps1    # 1200px -> 裁边 -> 512px（满幅）
 │   ├── make-icon.ps1       # 512px -> 多尺寸 ICO
 │   └── release.ps1         # 版本号 -> 编译 -> Inno 打包 -> GitHub Release
 └── src/
