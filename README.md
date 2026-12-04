@@ -21,29 +21,37 @@ M 68%
 
 <img src="assets/icon-512.png" width="160" alt="Fennec logo">
 
-**Fennec** 既是项目名，也是吉祥物：一只耳廓狐。Logo 使用橙色线稿：大耳、尖脸和卷起的
-尾巴用一条连贯的线概括，留白多、轮廓清楚，和程序“轻、快、只占一条任务栏”的定位一致。
+**Fennec** 既是项目名，也是吉祥物：一只耳廓狐。新 Logo 是白色圆角磁贴上的 3D 橙色线稿：
+大耳、尖脸和卷起的尾巴用一条连续的粗线概括，带柔和的高光、暖色反光和轻微投影；
+既保持“轻、快、只占一条任务栏”的轮廓，又能在 256px 下呈现一点立体质感。
 
-- **白底不透明**：图标是纯白 `#FFFFFF` 底，不使用透明通道；放在深色或浅色壁纸上都不会
-  出现黑边或半透明边缘。
-- **单色线稿**：线色约 `#DA4D2D`，只靠一条粗细均匀的线表达结构，没有渐变和写实明暗；
-  缩到 48px 仍然能认出耳廓狐的大耳与尾巴。
-- **构图**：耳朵在上、尾巴在下，视觉重心居中；四周留白在裁切母版时统一控制。
-- **干净底图**：裁切时去掉了原图右下角的水印，背景归一为纯白。
+- **白底不透明**：图标是纯白 `#FFFFFF` 底（圆角磁贴），不使用透明通道；放在深色或浅色壁纸上
+  都不会出现黑边或半透明边缘。
+- **3D 橙色线稿**：主色从亮橙 `#FF6C2A` 过渡到深橙 `#DE320E`，高光和阴影来自 SVG 里的
+  渐变与光照滤镜；不是位图描边，缩放到任意尺寸都清晰。
+- **构图**：耳朵在上、尾巴在下，视觉重心居中；圆角磁贴四周留白由 SVG viewBox 统一控制。
+- **矢量母版**：`assets/logo.svg` 是唯一源文件，PNG / ICO 都由它生成，不再需要手工裁切。
 
 | 用途 | 色值 |
 |---|---|
-| 线稿 | `#DA4D2D` |
-| 底色 | `#FFFFFF`（不透明） |
+| 高光 / 主色 / 暗部 | `#FF6C2A` / `#F8501C` / `#DE320E` |
+| 磁贴底色 | `#FFFFFF`（不透明，圆角） |
+| 磁贴边缘高光 | `#ECEFF4`（半透明） |
 
 图标资产与生成管线：
 
 ```
-assets/logo-source.png  # 1200px 清理后的白底母版（已去水印）
-assets/icon-512.png     # 512px 安装用图标（白底、不透明）
-tools/prepare-logo.ps1  # 1200px -> 512px，近白像素归一到纯白
-tools/make-icon.ps1     # 512px -> 多尺寸 ICO（16/24/32/48/64/128/256）
+assets/logo.svg         # 1024×1024 矢量母版（唯一源文件）
+assets/logo-source.png  # 1200px 白底 PNG（render-logo.ps1 生成）
+assets/icon-512.png     # 512px 安装图标（prepare-logo.ps1 生成）
+installer/Fennec.ico    # 16/24/32/48/64/128/256 多尺寸 ICO（make-icon.ps1 生成）
+tools/render-logo.ps1   # SVG -> 1200px PNG（构建期调用 Edge/Chrome，App 不依赖）
+tools/prepare-logo.ps1  # 1200px -> 512px，白底不透明
+tools/make-icon.ps1     # 512px -> 多尺寸 ICO
 ```
+
+`install.ps1` 会用 `assets/icon-512.png` 现生成多尺寸 ICO；App 和安装包都内嵌
+`installer/Fennec.ico`。
 
 `install.ps1` 会用 `assets\icon-512.png` 现生成多尺寸 ICO，不需要手工准备图标。
 
