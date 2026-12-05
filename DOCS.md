@@ -1,4 +1,4 @@
-# Fennec 文档索引
+# Fennec 文档导览
 
 > 这份文件只做一件事：说明每份文档**负责什么、不负责什么**，以及修改功能时应该同步哪一份。
 > 具体内容请点进对应文档。
@@ -7,7 +7,7 @@
 
 | 文档 | 受众 | 负责表达 | 不负责 |
 |---|---|---|---|
-| [README.md](README.md) | 用户、首次访客、GitHub 访客 | 产品是什么、解决哪些痛点、功能与交互、安装/升级/卸载、FAQ、资源占用 | 内部模块、算法细节、发布流程、产品路线 |
+| [README.md](README.md) | 用户、首次访客、GitHub 访客 | 产品是什么、解决哪些痛点、功能与交互、安装/升级/卸载、配置、资源占用、数据与隐私、已知限制、FAQ | 内部模块、算法细节、发布流程、产品路线 |
 | [PRODUCT.md](PRODUCT.md) | 产品经理、产品型开发、决策者 | 产品理念、目标用户与场景、功能取舍、方向与非目标、成功指标、风险 | 代码结构、API、构建命令、具体实现 |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 开发者、代码贡献者 | 技术目标、分层架构、模块地图、数据流、关键设计决策、测试、构建发布、贡献规范 | 营销文案、用户教程、产品路线 |
 | [DOCS.md](DOCS.md) | 所有人 | 文档职责边界、阅读路径、维护规则、同步清单 | 任何具体产品/技术内容 |
@@ -24,7 +24,7 @@
 | 你是谁 | 建议顺序 |
 |---|---|
 | 第一次听说 Fennec | [README](README.md) → 常见问题 → 安装 |
-| 想判断要不要用 | [README](README.md) 的“它解决什么问题”和资源占用 → [PRODUCT](PRODUCT.md) 的理念与非目标 |
+| 想判断要不要用 | [README](README.md) 的“我们想解决什么”和资源占用 → [PRODUCT](PRODUCT.md) 的理念与非目标 |
 | 想参与开发 | [README](README.md) → [ARCHITECTURE](ARCHITECTURE.md) → 对应源码模块 |
 | 想提产品建议 | [PRODUCT](PRODUCT.md) → [README](README.md) 的功能映射 → 提 issue |
 | 想改文档 | 本文件 → 对应文档的职责边界 |
@@ -51,14 +51,14 @@
 
 | 改动类型 | 必须更新 | 视情况更新 |
 |---|---|---|
-| 用户可见功能/交互/几何/文案 | README 的功能与交互速查 | PRODUCT 的功能映射；ARCHITECTURE 的行为契约 |
-| 新增/删除配置项 | README 配置表 | ARCHITECTURE 的配置说明 |
+| 用户可见功能/交互/几何/文案 | README 的界面说明与操作速查 | PRODUCT 的功能映射；ARCHITECTURE 的行为契约 |
+| 新增/删除配置项 | README 配置 | ARCHITECTURE 的配置说明 |
 | 新增指标或采样方式 | ARCHITECTURE 数据流 + README 功能 | PRODUCT 的方向/指标 |
 | 模块拆分/重命名/依赖变化 | ARCHITECTURE 模块地图 | README 的文档入口（如涉及） |
 | 性能/资源数据变化 | README 资源占用 + ARCHITECTURE 性能与资源 | PRODUCT 的成功指标 |
 | 产品方向/非目标变化 | PRODUCT | README 的一句话定位 |
 | 新增文档 | DOCS 的分工表 | README 的文档表 |
-| 安装/发布流程变化 | README 安装 + ARCHITECTURE 构建与发布 | — |
+| 安装/发布流程变化 | README 下载与安装 + ARCHITECTURE 构建与发布 | — |
 
 ## 写作风格
 
@@ -89,5 +89,5 @@
 - [ ] PRODUCT 的方向/非目标是否与当前实现冲突？
 - [ ] ARCHITECTURE 的模块树是否与 `src/` 一致？
 - [ ] 三份文档里的交叉链接是否还能跳转？
-- [ ] 新增的限制是否写进了 README FAQ 或 ARCHITECTURE 已知限制？
+- [ ] 新增的限制是否写进了 README 已知限制/FAQ 或 ARCHITECTURE 已知技术限制？
 - [ ] DOCS 的分工表是否需要新增/调整条目？
